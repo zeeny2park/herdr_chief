@@ -69,6 +69,8 @@ export default class CrossMachine extends View {
     this.historyHeight = 300;
     this.filterMachine = "__all__";
     this.folded = new Set();
+    this.hcDetailsByAddr = new Map();
+    this.hcTermsByAddr = new Map();
 
     this.initLoading = false;
     this.initApplying = false;
@@ -167,16 +169,80 @@ export default class CrossMachine extends View {
     });
   }
 
+  readCustomNames() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("cm_names") ?? "{}");
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  writeCustomName(addr, name) {
+    const map = this.readCustomNames();
+    if (name) map[addr] = name;
+    else delete map[addr];
+    try {
+      localStorage.setItem("cm_names", JSON.stringify(map));
+    } catch { /* ignore */ }
+  }
+
   refreshMachines(cx) {
     if (this.refreshing) return;
     this.refreshing = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await hc(["machine", "ls", "--json"]).catch(() => null);
+        const [r, lsRes] = await Promise.all([
+          hc(["machine", "ls", "--json"]).catch(() => null),
+          hc(["ls", "--json"]).catch(() => null),
+        ]);
         if (r?.code === 0) {
           const all = JSON.parse(r.stdout || "{}").machines ?? [];
           this.tempMachines = new Set(all.filter((m) => m.temporary).map((m) => m.name));
           this.hcMachines = all.filter((m) => !m.temporary);
+        }
+        if (lsRes?.code === 0) {
+          const liveTerms = (JSON.parse(lsRes.stdout || "{}").terminals ?? []).filter(
+            (tm) => !tm.state || tm.state === "live",
+          );
+          const agentByAddr = new Map();
+          for (const a of agents()) agentByAddr.set(a.address, a);
+          const termByAddr = new Map();
+          for (const tm of terminals()) termByAddr.set(tm.address, tm);
+
+          const nextHcTerms = new Map();
+          const needDetails = [];
+          for (const hcTerm of liveTerms) {
+            const addr = hcTerm.address;
+            nextHcTerms.set(addr, hcTerm);
+            const ag = agentByAddr.get(addr);
+            const tm = termByAddr.get(addr);
+            const progHint = String(tm?.program?.key || tm?.program?.name || hcTerm.agent || "").toLowerCase();
+            if (
+              !ag ||
+              isShellProgram(hcTerm.agent) ||
+              /^(node|node\.exe|python|python3|python\.exe)$/i.test(progHint)
+            ) {
+              needDetails.push(addr);
+            }
+          }
+          this.hcTermsByAddr = nextHcTerms;
+
+          if (needDetails.length > 0) {
+            await Promise.all(
+              needDetails.map(async (addr) => {
+                const g = await Promise.race([
+                  hc(["get", "--json", addr]).catch(() => null),
+                  cx.sleep(1500).then(() => null),
+                ]);
+                if (g?.code === 0) {
+                  try {
+                    this.hcDetailsByAddr.set(addr, JSON.parse(g.stdout || "{}"));
+                  } catch { /* ignore */ }
+                }
+              }),
+            );
+          }
         }
       } catch {
         // Keep last known machine list.
@@ -225,6 +291,13 @@ export default class CrossMachine extends View {
 
     const termByAddr = new Map();
     for (const tm of allTerminals) termByAddr.set(tm.address, tm);
+
+    const tabNameById = new Map();
+    for (const sp of allSpaces) {
+      for (const tb of sp.tabs ?? []) tabNameById.set(tb.id, tb.name);
+    }
+    this.tabNameById = tabNameById;
+    this.customNames = this.readCustomNames();
 
     const hcByName = new Map();
     for (const m of this.hcMachines) hcByName.set(m.name, m);
@@ -505,8 +578,23 @@ export default class CrossMachine extends View {
 
     const status = agent?.status ?? term?.status ?? null;
     const prog = agent?.program ?? term?.program ?? item.program ?? null;
-    const progName = prog?.name || agent?.app || "";
-    const labelName = term?.name || agent?.pane_name || pane?.name || "";
+    const getInfo = this.hcDetailsByAddr?.get(addr) ?? null;
+    const hcTerm = this.hcTermsByAddr?.get(addr) ?? null;
+    const detected = detectLlmFromTerminalInfo({
+      hcAgent: hcTerm?.agent ?? prog?.key ?? prog?.name ?? "",
+      agent,
+      term,
+      pane,
+      getInfo,
+    });
+    const progName = detected.isRunningLlm
+      ? detected.name
+      : (prog?.name || agent?.app || "");
+    const tabName = pane?.tab ? (this.tabNameById?.get(pane.tab) ?? "") : "";
+    const nonAutoTabName = tabName && !/^\d+$/.test(tabName) ? tabName : "";
+    const customName = this.customNames?.[addr] ?? "";
+    const labelName =
+      term?.name || agent?.pane_name || pane?.name || nonAutoTabName || customName || "";
     const cwd = pane?.cwd ?? term?.cwd ?? spaceFolder ?? "";
     const sinceAt = this.changed[addr]?.at ?? 0;
     const elapsed = sinceAt ? formatDuration(now - sinceAt) : "";
@@ -687,7 +775,17 @@ export default class CrossMachine extends View {
         }
 
         const paneByTerminal = new Map();
-        for (const p of panes()) if (p.terminal) paneByTerminal.set(p.terminal, p);
+        const paneCountByTab = new Map();
+        for (const p of panes()) {
+          if (p.terminal) paneByTerminal.set(p.terminal, p);
+          if (p.tab) paneCountByTab.set(p.tab, (paneCountByTab.get(p.tab) ?? 0) + 1);
+        }
+
+        const tabNameById = new Map();
+        for (const sp of spaces()) {
+          for (const tb of sp.tabs ?? []) tabNameById.set(tb.id, tb.name);
+        }
+        const customNames = this.readCustomNames();
 
         const agentByAddr = new Map();
         for (const a of agents()) agentByAddr.set(a.address, a);
@@ -711,7 +809,9 @@ export default class CrossMachine extends View {
             ]);
             if (g?.code === 0) {
               try {
-                getInfoByAddr.set(addr, JSON.parse(g.stdout || "{}"));
+                const parsed = JSON.parse(g.stdout || "{}");
+                getInfoByAddr.set(addr, parsed);
+                this.hcDetailsByAddr.set(addr, parsed);
               } catch { /* ignore */ }
             }
           }),
@@ -726,7 +826,18 @@ export default class CrossMachine extends View {
           const term = termByAddr.get(addr) ?? null;
           const getInfo = getInfoByAddr.get(addr) ?? null;
 
-          const initialName = pane?.name || term?.name || agent?.pane_name || "";
+          const tabId = pane?.tab ?? null;
+          const tabPaneCount = tabId ? (paneCountByTab.get(tabId) ?? 1) : 0;
+          const rawTabName = tabId ? (tabNameById.get(tabId) ?? "") : "";
+          const nonAutoTabName = rawTabName && !/^\d+$/.test(rawTabName) ? rawTabName : "";
+
+          const initialName =
+            pane?.name ||
+            term?.name ||
+            agent?.pane_name ||
+            nonAutoTabName ||
+            customNames[addr] ||
+            "";
           const inputState = InputState.new({ placeholder: "Terminal name", value: initialName });
           this.initInputs.set(addr, inputState);
 
@@ -739,7 +850,8 @@ export default class CrossMachine extends View {
           const runningStatus =
             agent?.status ?? hcTerm.status ?? getInfo?.status ?? (isRunningLlm ? "live" : "");
 
-          const sessionName = pane?.name || agent?.pane_name || term?.name || hcTerm.where || "";
+          const sessionName =
+            initialName || hcTerm.where || "";
           const turnVal = hcTerm.turn ?? getInfo?.turn;
           const sessionTurn =
             turnVal != null && Number(turnVal) > 0 ? `turn ${turnVal}` : "";
@@ -764,6 +876,8 @@ export default class CrossMachine extends View {
             where: hcTerm.where ?? "",
             cwd,
             paneId: pane?.pane ?? null,
+            tabId,
+            tabPaneCount,
             initialName,
             isRunningLlm,
             runningLlmName,
@@ -851,8 +965,14 @@ export default class CrossMachine extends View {
           const input = this.initInputs.get(row.address);
           const nextName = (input ? input.value() : row.initialName).trim();
 
-          if (row.paneId && nextName !== row.initialName) {
-            await run("pane.rename", { pane: row.paneId, name: nextName });
+          if (nextName !== row.initialName) {
+            if (row.paneId) {
+              await run("pane.rename", { pane: row.paneId, name: nextName });
+            }
+            if (row.tabId && row.tabPaneCount <= 1) {
+              await run("tab.rename", { id: row.tabId, name: nextName });
+            }
+            this.writeCustomName(row.address, nextName);
           }
 
           let activeCli = row.isRunningLlm ? row.runningLlmName : row.selectedCli;
