@@ -385,10 +385,18 @@ const BUILTIN_ICON_KEYS = new Set([
   "qoder",
 ]);
 
+function stripExeExt(name) {
+  return String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat|ps1)$/i, "");
+}
+
 export function defaultCliProg(key) {
-  const k = String(key ?? "").trim().toLowerCase();
+  const k = stripExeExt(key);
   if (!k) return null;
   if (k === "agy") return { icon: "icons/antigravity.svg", tint: true };
+  if (k === "claude-code") return { icon: "icons/claude.svg", tint: true };
   if (k === "cline") return { icon: "icons/agent.svg", tint: true };
   if (BUILTIN_ICON_KEYS.has(k)) return { icon: `icons/${k}.svg`, tint: true };
   return { icon: "icons/agent.svg", tint: true };
@@ -402,7 +410,7 @@ export function buildCliChoices(knownList) {
 
   for (const item of knownList ?? []) {
     if (!item || item.shell) continue;
-    const k = String(item.key ?? "").trim().toLowerCase();
+    const k = stripExeExt(item.key ?? "");
     if (k && item.icon) {
       metaByKey.set(k, { icon: item.icon, tint: Boolean(item.tint) });
     }
@@ -416,8 +424,9 @@ export function buildCliChoices(knownList) {
     if (argv.length === 0) continue;
     const cmd = argv.join(" ");
     const normCmd = cmd.toLowerCase();
-    const normKey = k || baseExeName(argv[0]);
-    if (EXCLUDED_CLI_KEYS.has(normKey) || EXCLUDED_CLI_KEYS.has(baseExeName(argv[0]))) {
+    const exeStem = stripExeExt(baseExeName(argv[0]));
+    const normKey = k || exeStem;
+    if (EXCLUDED_CLI_KEYS.has(normKey) || EXCLUDED_CLI_KEYS.has(exeStem)) {
       continue;
     }
     if (seenCmds.has(normCmd) || (normKey && seenKeys.has(normKey))) continue;

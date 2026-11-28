@@ -850,13 +850,13 @@ export default class CrossMachine extends View {
           const detected = detectLlmFromTerminalInfo({ hcAgent, agent, term, pane, getInfo });
           const isRunningLlm = detected.isRunningLlm;
           const runningLlmName = detected.name;
-          const runningProg =
-            agent?.program ??
-            (isRunningLlm
-              ? (term?.program?.icon && !/^(node|python)/i.test(term?.program?.key ?? "")
-                  ? term.program
-                  : defaultCliProg(runningLlmName))
-              : null);
+          const runningProg = agent?.program?.icon
+            ? agent.program
+            : isRunningLlm
+              ? term?.program?.icon && !/^(node|python)/i.test(term?.program?.key ?? "")
+                ? term.program
+                : defaultCliProg(runningLlmName)
+              : null;
           const runningStatus =
             agent?.status ?? hcTerm.status ?? getInfo?.status ?? (isRunningLlm ? "live" : "");
 
