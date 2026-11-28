@@ -142,7 +142,7 @@ export async function readWindowHistoryHeight() {
       if (Number.isFinite(h) && h > 0) winHeight = h;
     }
   } catch { /* use default 900 */ }
-  return Math.max(180, Math.round(winHeight / 3));
+  return Math.max(120, Math.min(220, Math.round(winHeight / 4.5)));
 }
 
 function sameHistoryEntry(raw, target) {

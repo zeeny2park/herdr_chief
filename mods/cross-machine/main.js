@@ -66,7 +66,7 @@ export default class CrossMachine extends View {
 
     this.chiefSummary = null;
     this.summaryTab = "latest"; // "latest" | "history"
-    this.historyHeight = 300;
+    this.historyHeight = 200;
     this.filterMachine = "__all__";
     this.folded = new Set();
     this.hcDetailsByAddr = new Map();
@@ -140,7 +140,7 @@ export default class CrossMachine extends View {
 
   refreshWindowHeight(cx) {
     cx.spawn(async (cx) => {
-      const nextH = await readWindowHistoryHeight().catch(() => 300);
+      const nextH = await readWindowHistoryHeight().catch(() => 200);
       if (nextH !== this.historyHeight) {
         this.historyHeight = nextH;
         cx.notify();
