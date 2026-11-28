@@ -35,6 +35,7 @@ import {
   parseUnameOs,
   formatLaunchCommand,
   parseTokensFromOutput,
+  defaultCliProg,
   buildCliChoices,
   clearCommandForCli,
   buildChiefPrompt,
@@ -849,6 +850,13 @@ export default class CrossMachine extends View {
           const detected = detectLlmFromTerminalInfo({ hcAgent, agent, term, pane, getInfo });
           const isRunningLlm = detected.isRunningLlm;
           const runningLlmName = detected.name;
+          const runningProg =
+            agent?.program ??
+            (isRunningLlm
+              ? (term?.program?.icon && !/^(node|python)/i.test(term?.program?.key ?? "")
+                  ? term.program
+                  : defaultCliProg(runningLlmName))
+              : null);
           const runningStatus =
             agent?.status ?? hcTerm.status ?? getInfo?.status ?? (isRunningLlm ? "live" : "");
 
@@ -883,6 +891,7 @@ export default class CrossMachine extends View {
             initialName,
             isRunningLlm,
             runningLlmName,
+            runningProg,
             runningStatus,
             sessionName,
             sessionTurn,
@@ -1180,7 +1189,23 @@ export default class CrossMachine extends View {
                     .items_center()
                     .when(row.isRunningLlm, (el) =>
                       el
-                        .child(this.pill(t, `Running: ${row.runningLlmName}`, t.done))
+                        .child(
+                          h_flex()
+                            .gap(4)
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.done + "1c")
+                            .items_center()
+                            .child(programIcon(row.runningProg, 11, t.done))
+                            .child(
+                              div()
+                                .text_size(10)
+                                .font_medium()
+                                .text_color(t.done)
+                                .child(`Running: ${row.runningLlmName}`),
+                            ),
+                        )
                         .when(Boolean(row.runningStatus), (sub) =>
                           sub.child(this.pill(t, STATUS_LABEL[row.runningStatus] ?? row.runningStatus, t[row.runningStatus] ?? t.muted)),
                         )
@@ -1201,18 +1226,36 @@ export default class CrossMachine extends View {
                       el
                         .child(div().text_size(10).text_color(t.muted).child("Launch CLI:"))
                         .children(
-                          row.cliChoices.map((choice, cIdx) =>
-                            this.btn(
-                              t,
-                              `cm-init-cli-${idx}-${cIdx}`,
-                              choice.label,
-                              (cx) => {
+                          row.cliChoices.map((choice, cIdx) => {
+                            const selected = row.selectedCli === choice.cmd;
+                            const bg = selected ? t.accent : t.raised;
+                            const fg = selected ? t.accent_foreground : t.foreground;
+                            return h_flex()
+                              .id(`cm-init-cli-${idx}-${cIdx}`)
+                              .gap(4)
+                              .px(7)
+                              .py(2)
+                              .rounded(5)
+                              .bg(bg)
+                              .items_center()
+                              .cursor_pointer()
+                              .hover((s) => s.opacity(0.86))
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
                                 row.selectedCli = choice.cmd;
                                 cx.notify();
-                              },
-                              { accent: row.selectedCli === choice.cmd },
-                            ),
-                          ),
+                              })
+                              .when(Boolean(choice.prog), (btnEl) =>
+                                btnEl.child(programIcon(choice.prog, 11, fg)),
+                              )
+                              .child(
+                                div()
+                                  .text_size(10.5)
+                                  .font_medium()
+                                  .text_color(fg)
+                                  .child(choice.label),
+                              );
+                          }),
                         ),
                     ),
                 );

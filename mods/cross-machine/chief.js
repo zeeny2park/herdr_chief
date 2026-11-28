@@ -365,28 +365,68 @@ export function parseTokensFromOutput(text) {
   return raw;
 }
 
+const EXCLUDED_CLI_KEYS = new Set(["copilot", "omp"]);
+
+const BUILTIN_ICON_KEYS = new Set([
+  "amp",
+  "antigravity",
+  "claude",
+  "codex",
+  "crush",
+  "cursor",
+  "gemini",
+  "goose",
+  "grok",
+  "hermes",
+  "kimi",
+  "kiro",
+  "opencode",
+  "pi",
+  "qoder",
+]);
+
+export function defaultCliProg(key) {
+  const k = String(key ?? "").trim().toLowerCase();
+  if (!k) return null;
+  if (k === "agy") return { icon: "icons/antigravity.svg", tint: true };
+  if (k === "cline") return { icon: "icons/agent.svg", tint: true };
+  if (BUILTIN_ICON_KEYS.has(k)) return { icon: `icons/${k}.svg`, tint: true };
+  return { icon: "icons/agent.svg", tint: true };
+}
+
 export function buildCliChoices(knownList) {
-  const choices = [{ label: "None", cmd: "", argv: [] }];
+  const choices = [{ label: "None", cmd: "", argv: [], prog: null }];
   const seenKeys = new Set();
   const seenCmds = new Set();
+  const metaByKey = new Map();
 
   for (const item of knownList ?? []) {
     if (!item || item.shell) continue;
+    const k = String(item.key ?? "").trim().toLowerCase();
+    if (k && item.icon) {
+      metaByKey.set(k, { icon: item.icon, tint: Boolean(item.tint) });
+    }
     if (item.installed === false) continue;
     const argv =
       Array.isArray(item.run) && item.run.length > 0
         ? item.run.map((a) => String(a ?? "").trim()).filter(Boolean)
-        : String(item.key ?? "").trim()
-          ? [String(item.key).trim()]
+        : k
+          ? [k]
           : [];
     if (argv.length === 0) continue;
     const cmd = argv.join(" ");
     const normCmd = cmd.toLowerCase();
-    const normKey = String(item.key || baseExeName(argv[0])).trim().toLowerCase();
+    const normKey = k || baseExeName(argv[0]);
+    if (EXCLUDED_CLI_KEYS.has(normKey) || EXCLUDED_CLI_KEYS.has(baseExeName(argv[0]))) {
+      continue;
+    }
     if (seenCmds.has(normCmd) || (normKey && seenKeys.has(normKey))) continue;
     seenCmds.add(normCmd);
     if (normKey) seenKeys.add(normKey);
-    choices.push({ label: item.key || item.name || argv[0], cmd, argv });
+    const prog = item.icon
+      ? { icon: item.icon, tint: Boolean(item.tint) }
+      : defaultCliProg(normKey);
+    choices.push({ label: item.key || item.name || argv[0], cmd, argv, prog });
   }
 
   const requiredDefaults = [
@@ -400,7 +440,8 @@ export function buildCliChoices(knownList) {
     if (seenKeys.has(def.key) || seenCmds.has(cmd.toLowerCase())) continue;
     seenKeys.add(def.key);
     seenCmds.add(cmd.toLowerCase());
-    choices.push({ label: def.label, cmd, argv: def.argv });
+    const prog = metaByKey.get(def.key) ?? defaultCliProg(def.key);
+    choices.push({ label: def.label, cmd, argv: def.argv, prog });
   }
 
   return choices;
