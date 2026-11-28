@@ -30,6 +30,7 @@ import {
   readWindowHistoryHeight,
   deleteHistoryItem,
   isShellProgram,
+  detectLlmFromTerminalInfo,
   inferOsFromCwd,
   parseUnameOs,
   formatLaunchCommand,
@@ -697,6 +698,25 @@ export default class CrossMachine extends View {
         this.releaseInitInputs();
         const now = Date.now();
 
+        // Query `hc get --json` in parallel for live terminals to detect
+        // non-standard CLIs (e.g. Cline running inside powershell.exe/node.exe)
+        // via foreground.argv / title and obtain created_ms/status_ms.
+        const getInfoByAddr = new Map();
+        await Promise.all(
+          liveTerms.map(async (hcTerm) => {
+            const addr = hcTerm.address;
+            const g = await Promise.race([
+              hc(["get", "--json", addr]).catch(() => null),
+              cx.sleep(1500).then(() => null),
+            ]);
+            if (g?.code === 0) {
+              try {
+                getInfoByAddr.set(addr, JSON.parse(g.stdout || "{}"));
+              } catch { /* ignore */ }
+            }
+          }),
+        );
+
         const rows = liveTerms.map((hcTerm) => {
           const addr = hcTerm.address;
           const machine = machineOfAddress(addr);
@@ -704,6 +724,7 @@ export default class CrossMachine extends View {
           const pane = paneByTerminal.get(addr) ?? null;
           const agent = agentByAddr.get(addr) ?? null;
           const term = termByAddr.get(addr) ?? null;
+          const getInfo = getInfoByAddr.get(addr) ?? null;
 
           const initialName = pane?.name || term?.name || agent?.pane_name || "";
           const inputState = InputState.new({ placeholder: "Terminal name", value: initialName });
@@ -712,19 +733,23 @@ export default class CrossMachine extends View {
           const hcAgent = hcTerm.agent ?? "";
           const cwd = hcTerm.cwd ?? pane?.cwd ?? term?.cwd ?? "";
           const rowOs = osByMachine.get(mKey) ?? inferOsFromCwd(cwd) ?? localOs;
-          const isRunningLlm = Boolean(agent) || !isShellProgram(hcAgent);
-          const runningLlmName =
-            agent?.program?.name || agent?.app || (!isShellProgram(hcAgent) ? hcAgent : "");
-          const runningStatus = agent?.status ?? hcTerm.status ?? (isRunningLlm ? "live" : "");
+          const detected = detectLlmFromTerminalInfo({ hcAgent, agent, term, pane, getInfo });
+          const isRunningLlm = detected.isRunningLlm;
+          const runningLlmName = detected.name;
+          const runningStatus =
+            agent?.status ?? hcTerm.status ?? getInfo?.status ?? (isRunningLlm ? "live" : "");
 
           const sessionName = pane?.name || agent?.pane_name || term?.name || hcTerm.where || "";
+          const turnVal = hcTerm.turn ?? getInfo?.turn;
           const sessionTurn =
-            hcTerm.turn != null && Number(hcTerm.turn) > 0 ? `turn ${hcTerm.turn}` : "";
+            turnVal != null && Number(turnVal) > 0 ? `turn ${turnVal}` : "";
           const sinceTs =
             this.changed[addr]?.at ??
             hcTerm.status_ms ??
+            getInfo?.status_ms ??
             term?.created_ms ??
             hcTerm.created_ms ??
+            getInfo?.created_ms ??
             0;
           const sessionElapsed =
             sinceTs > 0 && sinceTs <= now ? formatDuration(now - sinceTs) : "";

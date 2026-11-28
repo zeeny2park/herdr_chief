@@ -242,6 +242,62 @@ export function isShellProgram(agentName) {
   return !base || SHELL_NAMES.has(base);
 }
 
+const LLM_DETECT_NAMES = [
+  "cline",
+  "claude",
+  "codex",
+  "gemini",
+  "antigravity",
+  "agy",
+  "opencode",
+  "aider",
+  "pi",
+];
+
+function matchLlmToken(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return null;
+  for (const name of LLM_DETECT_NAMES) {
+    const re =
+      name === "pi"
+        ? /(?:^|[\\/])\bpi(?:\.(?:exe|cmd|ps1|js|mjs|cjs))?$/i
+        : new RegExp(`(?:^|[\\\\/\\s_-])${name}(?:$|[\\\\/\\s._-])`, "i");
+    if (re.test(s)) return name;
+  }
+  return null;
+}
+
+export function detectLlmFromTerminalInfo({ hcAgent, agent, term, pane, getInfo }) {
+  if (agent) {
+    return {
+      isRunningLlm: true,
+      name: agent?.program?.name || agent?.app || (!isShellProgram(hcAgent) ? hcAgent : "LLM"),
+    };
+  }
+  if (!isShellProgram(hcAgent)) {
+    return { isRunningLlm: true, name: hcAgent };
+  }
+
+  const fgArgv = Array.isArray(getInfo?.foreground?.argv) ? getInfo.foreground.argv : [];
+  for (const arg of fgArgv) {
+    const m = matchLlmToken(arg);
+    if (m) return { isRunningLlm: true, name: m };
+  }
+
+  const candidates = [
+    getInfo?.foreground?.name,
+    getInfo?.title,
+    term?.title,
+    pane?.title,
+  ];
+  for (const c of candidates) {
+    const m = matchLlmToken(c);
+    if (m) return { isRunningLlm: true, name: m };
+  }
+
+  return { isRunningLlm: false, name: "" };
+}
+
 export function inferOsFromCwd(cwd) {
   const s = String(cwd ?? "").trim();
   if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith("\\\\")) return "windows";
