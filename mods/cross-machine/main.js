@@ -853,7 +853,7 @@ export default class CrossMachine extends View {
                             .rounded(5)
                             .border_1()
                             .border_color(isChief ? t.accent : t.dim)
-                            .bg(isChief ? t.accent : "transparent"),
+                            .when(isChief, (el) => el.bg(t.accent)),
                         )
                         .child(
                           div()
