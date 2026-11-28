@@ -61,11 +61,17 @@ async function readHistoryFile(path) {
   }
 }
 
+export function joinAppPath(base, file) {
+  const b = String(base ?? "").replace(/[\\/]+$/, "");
+  const sep = b.includes("\\") ? "\\" : "/";
+  return b ? `${b}${sep}${file}` : file;
+}
+
 export async function readChiefSummary() {
   const base = appHome();
-  const jsonPath = `${base}/chief-summary.json`;
-  const mdPath = `${base}/chief-summary.md`;
-  const histPath = `${base}/chief-history.json`;
+  const jsonPath = joinAppPath(base, "chief-summary.json");
+  const mdPath = joinAppPath(base, "chief-summary.md");
+  const histPath = joinAppPath(base, "chief-history.json");
 
   const [jsonText, extraHistory] = await Promise.all([
     readTextFile(jsonPath).catch(() => null),
@@ -128,15 +134,17 @@ const SHELL_NAMES = new Set([
   "pwsh",
   "cmd.exe",
   "cmd",
+  "wsl.exe",
+  "wsl",
+  "nu.exe",
+  "nu",
   "bash",
   "bash.exe",
   "zsh",
   "sh",
   "fish",
-  "nu",
-  "nu.exe",
-  "wsl.exe",
-  "wsl",
+  "dash",
+  "ksh",
 ]);
 
 function baseExeName(name) {
@@ -151,41 +159,110 @@ export function isShellProgram(agentName) {
   return !base || SHELL_NAMES.has(base);
 }
 
+export function inferOsFromCwd(cwd) {
+  const s = String(cwd ?? "").trim();
+  if (/^[A-Za-z]:[\\/]/.test(s) || s.startsWith("\\\\")) return "windows";
+  if (s.startsWith("/")) return "linux";
+  return null;
+}
+
+export function parseUnameOs(unameOut) {
+  const s = String(unameOut ?? "").trim().toLowerCase();
+  if (!s) return null;
+  if (s.includes("darwin")) return "macos";
+  if (s.includes("linux")) return "linux";
+  if (s.includes("mingw") || s.includes("msys") || s.includes("cygwin") || s.includes("windows")) {
+    return "windows";
+  }
+  return null;
+}
+
+function quotePosixArg(arg) {
+  const s = String(arg ?? "");
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function quoteCmdArg(arg) {
+  const s = String(arg ?? "");
+  if (/^[A-Za-z0-9_./\\:=+-]+$/.test(s)) return s;
+  return `"${s.replace(/"/g, '\\"')}"`;
+}
+
+function quotePowerShellArg(arg) {
+  const s = String(arg ?? "");
+  if (/^[A-Za-z0-9_./\\:=+-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+export function formatLaunchCommand(argv, os, shellAgent) {
+  const parts = Array.isArray(argv) ? argv.map((a) => String(a ?? "").trim()).filter(Boolean) : [];
+  if (parts.length === 0) return "";
+
+  if (os === "windows") {
+    const shellBase = baseExeName(shellAgent);
+    if (shellBase === "cmd.exe" || shellBase === "cmd") {
+      return parts.map(quoteCmdArg).join(" ");
+    }
+    const [exe, ...rest] = parts;
+    const needsCallOp = !/^[A-Za-z0-9_./\\:=+-]+$/.test(exe);
+    const exeExpr = needsCallOp ? `& ${quotePowerShellArg(exe)}` : exe;
+    if (rest.length === 0) return exeExpr;
+    return `${exeExpr} ${rest.map(quotePowerShellArg).join(" ")}`;
+  }
+
+  return parts.map(quotePosixArg).join(" ");
+}
+
 export function buildCliChoices(knownList) {
-  const choices = [{ label: "None", cmd: "" }];
+  const choices = [{ label: "None", cmd: "", argv: [] }];
   const seen = new Set();
 
   for (const item of knownList ?? []) {
     if (!item || item.shell) continue;
     if (item.installed === false) continue;
-    const cmd = Array.isArray(item.run) && item.run.length > 0
-      ? item.run.join(" ").trim()
-      : String(item.key ?? "").trim();
-    if (!cmd) continue;
+    const argv =
+      Array.isArray(item.run) && item.run.length > 0
+        ? item.run.map((a) => String(a ?? "").trim()).filter(Boolean)
+        : String(item.key ?? "").trim()
+          ? [String(item.key).trim()]
+          : [];
+    if (argv.length === 0) continue;
+    const cmd = argv.join(" ");
     const norm = cmd.toLowerCase();
     if (seen.has(norm)) continue;
     seen.add(norm);
-    choices.push({ label: item.key || item.name || cmd, cmd });
+    choices.push({ label: item.key || item.name || argv[0], cmd, argv });
   }
 
   if (!seen.has("cline")) {
-    choices.push({ label: "cline", cmd: "cline" });
+    choices.push({ label: "cline", cmd: "cline", argv: ["cline"] });
   }
 
   return choices;
 }
 
-export function buildChiefPrompt({ chiefAddr, panels, summaryPath }) {
+export function buildChiefPrompt({ chiefAddr, chiefOs, panels }) {
+  const isWin = chiefOs === "windows";
+  const summaryPath = isWin
+    ? "%USERPROFILE%\\.config\\herdr-app\\chief-summary.json"
+    : "~/.config/herdr-app/chief-summary.json";
+
+  const multilineGuide = isWin
+    ? `   - Windows PowerShell에서 hc send 호출 시 중첩 따옴표 깨짐을 막기 위해 $msg = @' ... '@ here-string을 사용하라 (예: $msg = @' ... '@; hc send <target> $msg).`
+    : `   - POSIX 셸(macOS/Linux)에서 hc send로 멀티라인을 보낼 때는 $(cat <<'EOF' ... EOF) heredoc을 사용하라 (예: hc send <target> "$(cat <<'EOF' ... EOF)").`;
+
   const panelLines = (panels ?? []).map((p) => {
     const roleTag = p.address === chiefAddr ? " [CHIEF]" : "";
+    const osTag = p.os ? ` (${p.os})` : "";
     const nameStr = p.name || "(unnamed)";
     const cliStr = p.cli || "shell";
     const cwdStr = p.cwd || "-";
-    return `- ${p.address}${roleTag} | name: ${nameStr} | cli: ${cliStr} | cwd: ${cwdStr}`;
+    return `- ${p.address}${roleTag}${osTag} | name: ${nameStr} | cli: ${cliStr} | cwd: ${cwdStr}`;
   });
 
   return [
-    `너는 cross-machine 작업을 조율하는 Chief(비서실장) 에이전트다. 너의 터미널 ID는 ${chiefAddr} 이다.`,
+    `너는 cross-machine 작업을 조율하는 Chief(비서실장) 에이전트다. 너의 터미널 ID는 ${chiefAddr} (OS: ${chiefOs || "unknown"}) 이다.`,
     "",
     "1. 시작 전 반드시 `hc --skill` 을 실행해 hc CLI 사용법과 규칙을 확인하라.",
     "",
@@ -193,10 +270,11 @@ export function buildChiefPrompt({ chiefAddr, panels, summaryPath }) {
     ...(panelLines.length ? panelLines : ["- (감지된 패널 없음)"]),
     "",
     "3. 다른 LLM CLI 워커와의 협업 규칙:",
-    `   - 표준 OSC 7501 지원 에이전트(claude, codex, gemini, agy, antigravity 등)는 hc send <target> 및 hc wait <target> 로 턴 완료/상태를 추적할 수 있다.`,
+    "   - 표준 OSC 7501 지원 에이전트(claude, codex, gemini, agy, antigravity 등)는 hc send <target> 및 hc wait <target> 로 턴 완료/상태를 추적할 수 있다.",
     `   - Cline 등 비표준(OSC 7501 미지원) CLI는 hc wait / hc send --wait 가 프로세스 종료까지 블로킹되므로 사용하지 말고, 작업 지시 시 반드시 "완료 또는 막힘 시 hc send ${chiefAddr} \\"...\\" 로 보고하라"는 역방향 콜백을 포함하라.`,
-    `   - 콜백이 오지 않거나 응답이 멈춘 경우 hc read --lines 50 <target> 으로 화면을 직접 확인하라.`,
+    "   - 콜백이 오지 않거나 응답이 멈춘 경우 hc read --lines 50 <target> 으로 화면을 직접 확인하라.",
     "   - 긴 보고서나 표는 TUI 뷰포트에서 잘리지 않도록 임시 파일에 저장하게 하고, hc send 로는 임시 파일 경로만 전달받아 읽어라.",
+    multilineGuide,
     "",
     `4. Chief Summary 갱신 규칙 (${summaryPath}):`,
     "   - 작업 상태 변경 또는 단계 완료 시마다 chief-summary.json을 갱신하라.",

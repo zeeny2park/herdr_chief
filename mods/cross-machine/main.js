@@ -25,8 +25,12 @@ import {
   machineOfAddress,
   formatDuration,
   formatTokens,
+  joinAppPath,
   readChiefSummary,
   isShellProgram,
+  inferOsFromCwd,
+  parseUnameOs,
+  formatLaunchCommand,
   buildCliChoices,
   buildChiefPrompt,
 } from "./chief.js";
@@ -275,7 +279,7 @@ export default class CrossMachine extends View {
 
   renderChiefSummary(t) {
     const s = this.chiefSummary;
-    const summaryPathHint = `${appHome()}/chief-summary.json`;
+    const summaryPathHint = joinAppPath(appHome(), "chief-summary.json");
     const history = s?.history ?? [];
     const hasLatest = Boolean(s && (s.kind === "text" || s.headline || s.summary || s.items?.length));
 
@@ -576,14 +580,45 @@ export default class CrossMachine extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const [lsRes, knownList] = await Promise.all([
-          hc(["ls", "--json"]).catch(() => null),
-          knownAgents().catch(() => []),
-        ]);
-
+        const lsRes = await hc(["ls", "--json"]).catch(() => null);
         const rawTerms =
           lsRes?.code === 0 ? (JSON.parse(lsRes.stdout || "{}").terminals ?? []) : [];
         const liveTerms = rawTerms.filter((tm) => !tm.state || tm.state === "live");
+
+        const uniqueMachines = [null];
+        for (const tm of liveTerms) {
+          const m = machineOfAddress(tm.address);
+          if (m && !uniqueMachines.includes(m)) uniqueMachines.push(m);
+        }
+
+        const localOs = window()?.platform ?? "linux";
+        const machineResults = await Promise.all(
+          uniqueMachines.map(async (m) => {
+            const [known, unameRes] = await Promise.all([
+              knownAgents({ on: m }).catch(() => []),
+              m
+                ? Promise.race([
+                    hc(["exec", "--on", m, "uname", "-s"]).catch(() => null),
+                    cx.sleep(3000).then(() => null),
+                  ])
+                : Promise.resolve(null),
+            ]);
+            const sampleTerm = liveTerms.find((tm) => machineOfAddress(tm.address) === m);
+            const os = m
+              ? (parseUnameOs(unameRes?.code === 0 ? unameRes.stdout : "") ??
+                inferOsFromCwd(sampleTerm?.cwd) ??
+                "linux")
+              : localOs;
+            return { key: m ?? "__local__", os, choices: buildCliChoices(known) };
+          }),
+        );
+
+        const osByMachine = new Map();
+        const choicesByMachine = new Map();
+        for (const res of machineResults) {
+          osByMachine.set(res.key, res.os);
+          choicesByMachine.set(res.key, res.choices);
+        }
 
         const paneByTerminal = new Map();
         for (const p of panes()) if (p.terminal) paneByTerminal.set(p.terminal, p);
@@ -594,11 +629,12 @@ export default class CrossMachine extends View {
         const termByAddr = new Map();
         for (const tm of terminals()) termByAddr.set(tm.address, tm);
 
-        this.initCliChoices = buildCliChoices(knownList);
         this.releaseInitInputs();
 
         const rows = liveTerms.map((hcTerm) => {
           const addr = hcTerm.address;
+          const machine = machineOfAddress(addr);
+          const mKey = machine ?? "__local__";
           const pane = paneByTerminal.get(addr) ?? null;
           const agent = agentByAddr.get(addr) ?? null;
           const term = termByAddr.get(addr) ?? null;
@@ -608,6 +644,8 @@ export default class CrossMachine extends View {
           this.initInputs.set(addr, inputState);
 
           const hcAgent = hcTerm.agent ?? "";
+          const cwd = hcTerm.cwd ?? pane?.cwd ?? term?.cwd ?? "";
+          const rowOs = osByMachine.get(mKey) ?? inferOsFromCwd(cwd) ?? localOs;
           const isRunningLlm = Boolean(agent) || !isShellProgram(hcAgent);
           const runningLlmName =
             agent?.program?.name || agent?.app || (!isShellProgram(hcAgent) ? hcAgent : "");
@@ -615,13 +653,17 @@ export default class CrossMachine extends View {
 
           return {
             address: addr,
+            machine,
+            os: rowOs,
+            shellAgent: hcAgent,
             where: hcTerm.where ?? "",
-            cwd: hcTerm.cwd ?? pane?.cwd ?? term?.cwd ?? "",
+            cwd,
             paneId: pane?.pane ?? null,
             initialName,
             isRunningLlm,
             runningLlmName,
             runningStatus,
+            cliChoices: choicesByMachine.get(mKey) ?? buildCliChoices([]),
             selectedCli: "",
           };
         });
@@ -655,6 +697,7 @@ export default class CrossMachine extends View {
         const panelSnapshots = [];
         let chiefNewlyLaunched = false;
         let chiefCli = "";
+        let chiefOs = window()?.platform ?? "linux";
 
         for (const row of this.initRows) {
           const input = this.initInputs.get(row.address);
@@ -666,18 +709,25 @@ export default class CrossMachine extends View {
 
           let activeCli = row.isRunningLlm ? row.runningLlmName : row.selectedCli;
           if (!row.isRunningLlm && row.selectedCli) {
-            await hc(["send", row.address, row.selectedCli]);
-            if (row.address === this.initChiefAddr) {
-              chiefNewlyLaunched = true;
+            const choice = row.cliChoices.find((c) => c.cmd === row.selectedCli);
+            const argv = choice?.argv?.length ? choice.argv : [row.selectedCli];
+            const launchCmd = formatLaunchCommand(argv, row.os, row.shellAgent);
+            if (launchCmd) {
+              await hc(["send", row.address, launchCmd]);
+              if (row.address === this.initChiefAddr) {
+                chiefNewlyLaunched = true;
+              }
             }
           }
 
           if (row.address === this.initChiefAddr) {
             chiefCli = activeCli;
+            chiefOs = row.os;
           }
 
           panelSnapshots.push({
             address: row.address,
+            os: row.os,
             name: nextName || row.initialName,
             cli: activeCli || "shell",
             cwd: row.cwd,
@@ -699,8 +749,8 @@ export default class CrossMachine extends View {
 
           const prompt = buildChiefPrompt({
             chiefAddr: this.initChiefAddr,
+            chiefOs,
             panels: panelSnapshots,
-            summaryPath: `${appHome()}/chief-summary.json`,
           });
           await hc(["send", this.initChiefAddr, prompt]);
         }
@@ -815,6 +865,7 @@ export default class CrossMachine extends View {
                     )
                     .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(row.address))
                     .when(Boolean(row.where), (el) => el.child(this.pill(t, row.where, t.dim)))
+                    .when(Boolean(row.os), (el) => el.child(this.pill(t, row.os, t.muted)))
                     .child(div().flex_1())
                     .when(Boolean(inputState), (el) =>
                       el.child(
@@ -849,7 +900,7 @@ export default class CrossMachine extends View {
                       el
                         .child(div().text_size(10).text_color(t.muted).child("Launch CLI:"))
                         .children(
-                          this.initCliChoices.map((choice, cIdx) =>
+                          row.cliChoices.map((choice, cIdx) =>
                             this.btn(
                               t,
                               `cm-init-cli-${idx}-${cIdx}`,
