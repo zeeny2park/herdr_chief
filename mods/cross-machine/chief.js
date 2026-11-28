@@ -214,9 +214,22 @@ export function formatLaunchCommand(argv, os, shellAgent) {
   return parts.map(quotePosixArg).join(" ");
 }
 
+export function parseTokensFromOutput(text) {
+  const s = String(text ?? "");
+  if (!s) return null;
+  const m =
+    s.match(/\b(\d+(?:[.,]\d+)?\s*[kKmM]?)\s*(?:tokens?|tok)\b/i) ??
+    s.match(/\btokens?\s*[:=]\s*(\d+(?:[.,]\d+)?\s*[kKmM]?)/i);
+  if (!m) return null;
+  const raw = m[1].replace(/\s+/g, "").replace(/,/g, "");
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
 export function buildCliChoices(knownList) {
   const choices = [{ label: "None", cmd: "", argv: [] }];
-  const seen = new Set();
+  const seenKeys = new Set();
+  const seenCmds = new Set();
 
   for (const item of knownList ?? []) {
     if (!item || item.shell) continue;
@@ -229,14 +242,26 @@ export function buildCliChoices(knownList) {
           : [];
     if (argv.length === 0) continue;
     const cmd = argv.join(" ");
-    const norm = cmd.toLowerCase();
-    if (seen.has(norm)) continue;
-    seen.add(norm);
+    const normCmd = cmd.toLowerCase();
+    const normKey = String(item.key || baseExeName(argv[0])).trim().toLowerCase();
+    if (seenCmds.has(normCmd) || (normKey && seenKeys.has(normKey))) continue;
+    seenCmds.add(normCmd);
+    if (normKey) seenKeys.add(normKey);
     choices.push({ label: item.key || item.name || argv[0], cmd, argv });
   }
 
-  if (!seen.has("cline")) {
-    choices.push({ label: "cline", cmd: "cline", argv: ["cline"] });
+  const requiredDefaults = [
+    { key: "gemini", label: "gemini", argv: ["gemini"] },
+    { key: "codex", label: "codex", argv: ["codex", "--no-daemon"] },
+    { key: "cline", label: "cline", argv: ["cline"] },
+  ];
+
+  for (const def of requiredDefaults) {
+    const cmd = def.argv.join(" ");
+    if (seenKeys.has(def.key) || seenCmds.has(cmd.toLowerCase())) continue;
+    seenKeys.add(def.key);
+    seenCmds.add(cmd.toLowerCase());
+    choices.push({ label: def.label, cmd, argv: def.argv });
   }
 
   return choices;

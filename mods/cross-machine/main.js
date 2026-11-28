@@ -31,6 +31,7 @@ import {
   inferOsFromCwd,
   parseUnameOs,
   formatLaunchCommand,
+  parseTokensFromOutput,
   buildCliChoices,
   buildChiefPrompt,
 } from "./chief.js";
@@ -630,6 +631,7 @@ export default class CrossMachine extends View {
         for (const tm of terminals()) termByAddr.set(tm.address, tm);
 
         this.releaseInitInputs();
+        const now = Date.now();
 
         const rows = liveTerms.map((hcTerm) => {
           const addr = hcTerm.address;
@@ -640,7 +642,7 @@ export default class CrossMachine extends View {
           const term = termByAddr.get(addr) ?? null;
 
           const initialName = pane?.name || term?.name || agent?.pane_name || "";
-          const inputState = InputState.new({ placeholder: "Pane name", value: initialName });
+          const inputState = InputState.new({ placeholder: "Terminal name", value: initialName });
           this.initInputs.set(addr, inputState);
 
           const hcAgent = hcTerm.agent ?? "";
@@ -650,6 +652,20 @@ export default class CrossMachine extends View {
           const runningLlmName =
             agent?.program?.name || agent?.app || (!isShellProgram(hcAgent) ? hcAgent : "");
           const runningStatus = agent?.status ?? hcTerm.status ?? (isRunningLlm ? "live" : "");
+
+          const sessionName = pane?.name || agent?.pane_name || term?.name || hcTerm.where || "";
+          const sessionTurn =
+            hcTerm.turn != null && Number(hcTerm.turn) > 0 ? `turn ${hcTerm.turn}` : "";
+          const sinceTs =
+            this.changed[addr]?.at ??
+            hcTerm.status_ms ??
+            term?.created_ms ??
+            hcTerm.created_ms ??
+            0;
+          const sessionElapsed =
+            sinceTs > 0 && sinceTs <= now ? formatDuration(now - sinceTs) : "";
+          const sessionTokens =
+            term?.report?.tokens ?? term?.tokens ?? hcTerm?.tokens ?? agent?.tokens ?? null;
 
           return {
             address: addr,
@@ -663,6 +679,10 @@ export default class CrossMachine extends View {
             isRunningLlm,
             runningLlmName,
             runningStatus,
+            sessionName,
+            sessionTurn,
+            sessionElapsed,
+            sessionTokens,
             cliChoices: choicesByMachine.get(mKey) ?? buildCliChoices([]),
             selectedCli: "",
           };
@@ -676,6 +696,45 @@ export default class CrossMachine extends View {
               r.initialName.toLowerCase() === "chief",
           );
           this.initChiefAddr = chiefMatch?.address ?? rows[0]?.address ?? null;
+        }
+
+        // Non-blocking enrichment for running LLM rows missing elapsed or tokens.
+        for (const row of rows) {
+          if (!row.isRunningLlm) continue;
+          if (row.sessionElapsed && row.sessionTokens != null) continue;
+          cx.spawn(async (cx) => {
+            let updated = false;
+            if (!row.sessionElapsed) {
+              const g = await Promise.race([
+                hc(["get", "--json", row.address]).catch(() => null),
+                cx.sleep(1500).then(() => null),
+              ]);
+              if (g?.code === 0) {
+                try {
+                  const info = JSON.parse(g.stdout || "{}");
+                  const ts = info.status_ms ?? info.created_ms ?? 0;
+                  if (ts > 0 && ts <= Date.now()) {
+                    row.sessionElapsed = formatDuration(Date.now() - ts);
+                    updated = true;
+                  }
+                } catch { /* ignore */ }
+              }
+            }
+            if (row.sessionTokens == null) {
+              const rd = await Promise.race([
+                hc(["read", "--lines", "8", row.address]).catch(() => null),
+                cx.sleep(1500).then(() => null),
+              ]);
+              if (rd?.code === 0) {
+                const tok = parseTokensFromOutput(rd.stdout);
+                if (tok != null && tok !== "") {
+                  row.sessionTokens = tok;
+                  updated = true;
+                }
+              }
+            }
+            if (updated) cx.notify();
+          });
         }
       } catch (err) {
         this.initError = String(err?.message ?? err ?? "Failed to load terminals");
@@ -783,7 +842,7 @@ export default class CrossMachine extends View {
           .gap(6)
           .items_center()
           .child(svg(I("server")).size(14).text_color(t.accent))
-          .child(div().text_size(13).font_semibold().child("Init Cross-Machine Session"))
+          .child(div().text_size(13).font_semibold().child("Init Orchestration"))
           .child(div().flex_1())
           .child(this.btn(t, "cm-init-refresh", this.initLoading ? "…" : "Refresh", (cx) => this.loadInitData(cx)))
           .child(this.btn(t, "cm-init-close", "Esc", () => this.close())),
@@ -901,6 +960,18 @@ export default class CrossMachine extends View {
                         .child(this.pill(t, `Running: ${row.runningLlmName}`, t.done))
                         .when(Boolean(row.runningStatus), (sub) =>
                           sub.child(this.pill(t, STATUS_LABEL[row.runningStatus] ?? row.runningStatus, t[row.runningStatus] ?? t.muted)),
+                        )
+                        .when(Boolean(row.sessionName), (sub) =>
+                          sub.child(div().text_size(10.5).font_medium().text_color(t.muted).child(row.sessionName)),
+                        )
+                        .when(Boolean(row.sessionTurn), (sub) =>
+                          sub.child(div().text_size(10).text_color(t.dim).child(row.sessionTurn)),
+                        )
+                        .when(Boolean(row.sessionElapsed), (sub) =>
+                          sub.child(div().text_size(10).text_color(t.dim).child(row.sessionElapsed)),
+                        )
+                        .when(row.sessionTokens != null && row.sessionTokens !== "", (sub) =>
+                          sub.child(this.pill(t, `${formatTokens(row.sessionTokens)} tok`, t.accent)),
                         ),
                     )
                     .when(!row.isRunningLlm, (el) =>
