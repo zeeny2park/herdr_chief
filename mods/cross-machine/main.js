@@ -27,6 +27,8 @@ import {
   formatTokens,
   joinAppPath,
   readChiefSummary,
+  readWindowHistoryHeight,
+  deleteHistoryItem,
   isShellProgram,
   inferOsFromCwd,
   parseUnameOs,
@@ -63,6 +65,7 @@ export default class CrossMachine extends View {
 
     this.chiefSummary = null;
     this.summaryTab = "latest"; // "latest" | "history"
+    this.historyHeight = 300;
     this.filterMachine = "__all__";
     this.folded = new Set();
 
@@ -129,6 +132,31 @@ export default class CrossMachine extends View {
   refreshAll(cx) {
     this.refreshMachines(cx);
     this.refreshSummary(cx);
+    this.refreshWindowHeight(cx);
+  }
+
+  refreshWindowHeight(cx) {
+    cx.spawn(async (cx) => {
+      const nextH = await readWindowHistoryHeight().catch(() => 300);
+      if (nextH !== this.historyHeight) {
+        this.historyHeight = nextH;
+        cx.notify();
+      }
+    });
+  }
+
+  removeHistoryItem(it, idx, cx) {
+    if (this.chiefSummary && Array.isArray(this.chiefSummary.history)) {
+      this.chiefSummary = {
+        ...this.chiefSummary,
+        history: this.chiefSummary.history.filter((_, i) => i !== idx),
+      };
+      cx.notify();
+    }
+    cx.spawn(async (cx) => {
+      await deleteHistoryItem(it).catch(() => false);
+      this.refreshSummary(cx);
+    });
   }
 
   refreshSummary(cx) {
@@ -399,7 +427,11 @@ export default class CrossMachine extends View {
           .when(history.length > 0, (sub) =>
             sub.child(
               v_flex()
+                .id("cm-history-scroll")
+                .h(this.historyHeight)
+                .min_h(0)
                 .gap(4)
+                .overflow_y_scroll()
                 .children(
                   history.map((it, idx) => {
                     const tok = formatTokens(it.tokens);
@@ -421,7 +453,21 @@ export default class CrossMachine extends View {
                           .min_w(0)
                           .when(Boolean(it.status), (r) => r.child(this.pill(t, it.status, col)))
                           .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(it.task || "(untitled)"))
-                          .when(Boolean(tok), (r) => r.child(this.pill(t, `${tok} tok`, t.accent))),
+                          .when(Boolean(tok), (r) => r.child(this.pill(t, `${tok} tok`, t.accent)))
+                          .child(
+                            div()
+                              .id(`cm-hist-del-${idx}`)
+                              .p(2)
+                              .rounded(4)
+                              .cursor_pointer()
+                              .tooltip("Delete history item")
+                              .hover((s) => s.bg(t.blocked + "22"))
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                this.removeHistoryItem(it, idx, cx);
+                              })
+                              .child(svg(I("x")).size(10).flex_none().text_color(t.dim)),
+                          ),
                       )
                       .when(Boolean(repoLabel), (r) =>
                         r.child(

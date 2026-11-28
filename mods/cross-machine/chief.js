@@ -1,7 +1,7 @@
 // Helpers for Cross-Machine monitor: Chief Summary / History reader,
 // token formatting, and duration formatting.
 
-import { appHome, readTextFile } from "herdr";
+import { appHome, readTextFile, writeTextFile } from "herdr";
 
 export function machineOfAddress(addr) {
   const s = String(addr ?? "");
@@ -28,7 +28,7 @@ export function formatTokens(tokens) {
   return String(tokens).trim();
 }
 
-function normHistoryItem(it) {
+function normHistoryItem(it, source = null, sourceIndex = -1) {
   if (!it || typeof it !== "object") return null;
   const task = it.task ?? it.title ?? "";
   const agent = it.agent ?? it.owner ?? "";
@@ -46,6 +46,8 @@ function normHistoryItem(it) {
     updated_at,
     repo,
     branch,
+    _source: source,
+    _index: sourceIndex,
   };
 }
 
@@ -55,7 +57,7 @@ async function readHistoryFile(path) {
   try {
     const data = JSON.parse(text.replace(/^\uFEFF/, ""));
     const list = Array.isArray(data) ? data : Array.isArray(data?.history) ? data.history : Array.isArray(data?.items) ? data.items : [];
-    return list.map(normHistoryItem).filter(Boolean);
+    return list.map((it, idx) => normHistoryItem(it, "history", idx)).filter(Boolean);
   } catch {
     return [];
   }
@@ -82,7 +84,9 @@ export async function readChiefSummary() {
     try {
       const data = JSON.parse(jsonText.replace(/^\uFEFF/, ""));
       if (data && typeof data === "object" && !Array.isArray(data)) {
-        const inlineHistory = Array.isArray(data.history) ? data.history.map(normHistoryItem).filter(Boolean) : [];
+        const inlineHistory = Array.isArray(data.history)
+          ? data.history.map((it, idx) => normHistoryItem(it, "summary", idx)).filter(Boolean)
+          : [];
         return {
           kind: "json",
           path: jsonPath,
@@ -125,6 +129,85 @@ export async function readChiefSummary() {
   }
 
   return null;
+}
+
+export async function readWindowHistoryHeight() {
+  const winPath = joinAppPath(appHome(), "window.json");
+  let winHeight = 900;
+  try {
+    const text = await readTextFile(winPath).catch(() => null);
+    if (text && text.trim()) {
+      const data = JSON.parse(text.replace(/^\uFEFF/, ""));
+      const h = Number(data?.bounds?.[3]);
+      if (Number.isFinite(h) && h > 0) winHeight = h;
+    }
+  } catch { /* use default 900 */ }
+  return Math.max(180, Math.round(winHeight / 3));
+}
+
+function sameHistoryEntry(raw, target) {
+  const norm = normHistoryItem(raw);
+  if (!norm || !target) return false;
+  return (
+    norm.task === target.task &&
+    norm.agent === target.agent &&
+    norm.updated_at === target.updated_at &&
+    String(norm.tokens) === String(target.tokens)
+  );
+}
+
+function removeHistoryFromArray(list, item) {
+  if (!Array.isArray(list)) return false;
+  if (
+    Number.isInteger(item._index) &&
+    item._index >= 0 &&
+    item._index < list.length &&
+    sameHistoryEntry(list[item._index], item)
+  ) {
+    list.splice(item._index, 1);
+    return true;
+  }
+  const fallbackIdx = list.findIndex((raw) => sameHistoryEntry(raw, item));
+  if (fallbackIdx >= 0) {
+    list.splice(fallbackIdx, 1);
+    return true;
+  }
+  return false;
+}
+
+export async function deleteHistoryItem(item) {
+  if (!item || !item._source) return false;
+  const base = appHome();
+
+  if (item._source === "summary") {
+    const jsonPath = joinAppPath(base, "chief-summary.json");
+    const jsonText = await readTextFile(jsonPath).catch(() => null);
+    if (!jsonText || !jsonText.trim()) return false;
+    const data = JSON.parse(jsonText.replace(/^\uFEFF/, ""));
+    if (!data || typeof data !== "object" || !Array.isArray(data.history)) return false;
+    if (!removeHistoryFromArray(data.history, item)) return false;
+    await writeTextFile(jsonPath, JSON.stringify(data, null, 2), jsonText);
+    return true;
+  }
+
+  if (item._source === "history") {
+    const histPath = joinAppPath(base, "chief-history.json");
+    const histText = await readTextFile(histPath).catch(() => null);
+    if (!histText || !histText.trim()) return false;
+    const data = JSON.parse(histText.replace(/^\uFEFF/, ""));
+    const targetList = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.history)
+        ? data.history
+        : Array.isArray(data?.items)
+          ? data.items
+          : null;
+    if (!removeHistoryFromArray(targetList, item)) return false;
+    await writeTextFile(histPath, JSON.stringify(data, null, 2), histText);
+    return true;
+  }
+
+  return false;
 }
 
 const SHELL_NAMES = new Set([
