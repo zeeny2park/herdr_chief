@@ -253,6 +253,20 @@ export default class CrossMachine extends View {
     return id ? el.id(id) : el;
   }
 
+  iconPill(t, iconName, count, color, tooltipText, id) {
+    const el = h_flex()
+      .gap(3)
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .bg(color + "1c")
+      .items_center()
+      .child(svg(I(iconName)).size(10).flex_none().text_color(color))
+      .child(div().text_size(10).font_medium().text_color(color).child(`${count}`));
+    if (tooltipText) el.tooltip(tooltipText);
+    return id ? el.id(id) : el;
+  }
+
   btn(t, id, label, onClick, opts = {}) {
     const bg = opts.accent ? t.accent : t.raised;
     const fg = opts.accent ? t.accent_foreground : t.foreground;
@@ -534,9 +548,13 @@ export default class CrossMachine extends View {
           .child(svg(I(m.name ? "server" : "monitor")).size(13).text_color(t.foreground))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(m.label))
           .child(this.pill(t, m.connState, connCol))
-          .when(m.counts.blocked > 0, (el) => el.child(this.pill(t, `${m.counts.blocked}!`, t.blocked)))
-          .when(m.counts.working > 0, (el) => el.child(this.pill(t, `${m.counts.working}w`, t.working)))
-          .child(div().text_size(10).text_color(t.dim).child(`${m.terminals.length}`)),
+          .when(m.counts.blocked > 0, (el) =>
+            el.child(this.iconPill(t, "x", m.counts.blocked, t.blocked, `Blocked: ${m.counts.blocked}`, `cm-m-${m.key}-blocked`)),
+          )
+          .when(m.counts.working > 0, (el) =>
+            el.child(this.iconPill(t, "spinner", m.counts.working, t.working, `Working: ${m.counts.working}`, `cm-m-${m.key}-working`)),
+          )
+          .child(this.iconPill(t, "terminal", m.terminals.length, t.dim, `Terminals: ${m.terminals.length}`, `cm-m-${m.key}-terms`)),
       )
       .when(!collapsed, (el) =>
         el
@@ -1055,10 +1073,14 @@ export default class CrossMachine extends View {
           .items_center()
           .child(svg(I("server")).size(14).text_color(t.accent))
           .child(div().text_size(13).font_semibold().child("Chief"))
-          .child(this.pill(t, `${machineRecords.length}m`, t.dim))
-          .child(this.pill(t, `${totalAgents}a`, t.muted))
-          .when(totalWorking > 0, (el) => el.child(this.pill(t, `${totalWorking}w`, t.working)))
-          .when(totalBlocked > 0, (el) => el.child(this.pill(t, `${totalBlocked}!`, t.blocked)))
+          .child(this.iconPill(t, "server", machineRecords.length, t.dim, `Machines: ${machineRecords.length}`, "cm-h-machines"))
+          .child(this.iconPill(t, "terminal", totalAgents, t.muted, `Agents: ${totalAgents}`, "cm-h-agents"))
+          .when(totalWorking > 0, (el) =>
+            el.child(this.iconPill(t, "spinner", totalWorking, t.working, `Working: ${totalWorking}`, "cm-h-working")),
+          )
+          .when(totalBlocked > 0, (el) =>
+            el.child(this.iconPill(t, "x", totalBlocked, t.blocked, `Blocked: ${totalBlocked}`, "cm-h-blocked")),
+          )
           .child(div().flex_1())
           .child(this.btn(t, "cm-refresh", this.refreshing ? "…" : "Refresh", (cx) => this.refreshAll(cx)))
           .child(
