@@ -11,7 +11,7 @@ Designed for a **Chief-of-Staff** workflow where an LLM CLI orchestrates local a
     - `History`: displays completed/large tasks with `task`, `agent`, formatted `tokens` (e.g. `12.4k`, `1.2M`), `status`, and `updated_at`.
   - **Cross-Machine Agent & Terminal Monitor**:
     - Groups live agents and terminals by machine (**Local** + non-temporary remote machines from `hc machine ls --json`).
-    - Shows each agent's address (`t1`, `t7`, `168.110.98.191/t1`), label, program kind, status (`working` / `blocked` / `done` / `idle`), elapsed time since last status change, and `cwd`.
+    - Shows each agent's address (`t1`, `t7`, `vps/t1`), label, program kind, status (`working` / `blocked` / `done` / `idle`), elapsed time since last status change, and `cwd`.
     - Click any row to focus its terminal pane (`pane.focus`).
     - Also available as a command-palette overlay (`Cross-Machine Orchestrator` via `mod.open`).
 - **`mods/tabs-chief/`** (`mod.json`, `main.js`, `*.svg`)
