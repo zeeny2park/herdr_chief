@@ -2,7 +2,7 @@
 // agent status, elapsed time, and cwd. Click any agent row to focus its pane.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Input, InputState } from "gpui-base";
 import {
   machines,
   spaces,
@@ -15,7 +15,9 @@ import {
   appHome,
   checking,
   props,
+  openOverlay,
   closeOverlay,
+  knownAgents,
   window,
   nextCommand,
 } from "herdr";
@@ -24,6 +26,9 @@ import {
   formatDuration,
   formatTokens,
   readChiefSummary,
+  isShellProgram,
+  buildCliChoices,
+  buildChiefPrompt,
 } from "./chief.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -46,6 +51,7 @@ function programIcon(prog, size, color) {
 export default class CrossMachine extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    this.isInitMode = Boolean(_props?.mode === "init" || props()?.mode === "init");
     this.hcMachines = [];
     this.tempMachines = new Set();
     this.refreshing = false;
@@ -54,6 +60,14 @@ export default class CrossMachine extends View {
     this.summaryTab = "latest"; // "latest" | "history"
     this.filterMachine = "__all__";
     this.folded = new Set();
+
+    this.initLoading = false;
+    this.initApplying = false;
+    this.initError = null;
+    this.initRows = [];
+    this.initChiefAddr = null;
+    this.initCliChoices = [];
+    this.initInputs = new Map();
 
     try {
       this.changed = JSON.parse(localStorage.getItem("cm_changed") ?? "{}");
@@ -66,13 +80,17 @@ export default class CrossMachine extends View {
 
     if (checking()) return;
 
-    this.refreshAll(cx);
-
-    // Gentle 12s polling only while the window is visible.
-    cx.timer.every(12000, (cx) => {
-      if (window()?.visible === false) return;
+    if (this.isInitMode) {
+      this.loadInitData(cx);
+    } else {
       this.refreshAll(cx);
-    });
+
+      // Gentle 12s polling only while the window is visible.
+      cx.timer.every(12000, (cx) => {
+        if (window()?.visible === false) return;
+        this.refreshAll(cx);
+      });
+    }
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -135,7 +153,15 @@ export default class CrossMachine extends View {
     });
   }
 
+  releaseInitInputs() {
+    for (const input of this.initInputs.values()) {
+      try { input.release(); } catch { /* ignore */ }
+    }
+    this.initInputs.clear();
+  }
+
   close() {
+    if (this.isInitMode) this.releaseInitInputs();
     const id = props()?.overlay;
     if (id) closeOverlay(id);
   }
@@ -269,8 +295,7 @@ export default class CrossMachine extends View {
           .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Chief Summary"))
           .child(div().flex_1())
           .child(this.btn(t, "cm-sum-tab-latest", "Latest", (cx) => { this.summaryTab = "latest"; cx.notify(); }, { accent: this.summaryTab === "latest" }))
-          .child(this.btn(t, "cm-sum-tab-history", history.length ? `History (${history.length})` : "History", (cx) => { this.summaryTab = "history"; cx.notify(); }, { accent: this.summaryTab === "history" }))
-          .child(this.btn(t, "cm-summary-refresh", "Refresh", (cx) => this.refreshSummary(cx))),
+          .child(this.btn(t, "cm-sum-tab-history", history.length ? `History (${history.length})` : "History", (cx) => { this.summaryTab = "history"; cx.notify(); }, { accent: this.summaryTab === "history" })),
       )
       .when(this.summaryTab === "latest", (el) =>
         el
@@ -543,8 +568,337 @@ export default class CrossMachine extends View {
       );
   }
 
+  loadInitData(cx) {
+    if (this.initLoading) return;
+    this.initLoading = true;
+    this.initError = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const [lsRes, knownList] = await Promise.all([
+          hc(["ls", "--json"]).catch(() => null),
+          knownAgents().catch(() => []),
+        ]);
+
+        const rawTerms =
+          lsRes?.code === 0 ? (JSON.parse(lsRes.stdout || "{}").terminals ?? []) : [];
+        const liveTerms = rawTerms.filter((tm) => !tm.state || tm.state === "live");
+
+        const paneByTerminal = new Map();
+        for (const p of panes()) if (p.terminal) paneByTerminal.set(p.terminal, p);
+
+        const agentByAddr = new Map();
+        for (const a of agents()) agentByAddr.set(a.address, a);
+
+        const termByAddr = new Map();
+        for (const tm of terminals()) termByAddr.set(tm.address, tm);
+
+        this.initCliChoices = buildCliChoices(knownList);
+        this.releaseInitInputs();
+
+        const rows = liveTerms.map((hcTerm) => {
+          const addr = hcTerm.address;
+          const pane = paneByTerminal.get(addr) ?? null;
+          const agent = agentByAddr.get(addr) ?? null;
+          const term = termByAddr.get(addr) ?? null;
+
+          const initialName = pane?.name || term?.name || agent?.pane_name || "";
+          const inputState = InputState.new({ placeholder: "Pane name", value: initialName });
+          this.initInputs.set(addr, inputState);
+
+          const hcAgent = hcTerm.agent ?? "";
+          const isRunningLlm = Boolean(agent) || !isShellProgram(hcAgent);
+          const runningLlmName =
+            agent?.program?.name || agent?.app || (!isShellProgram(hcAgent) ? hcAgent : "");
+          const runningStatus = agent?.status ?? hcTerm.status ?? (isRunningLlm ? "live" : "");
+
+          return {
+            address: addr,
+            where: hcTerm.where ?? "",
+            cwd: hcTerm.cwd ?? pane?.cwd ?? term?.cwd ?? "",
+            paneId: pane?.pane ?? null,
+            initialName,
+            isRunningLlm,
+            runningLlmName,
+            runningStatus,
+            selectedCli: "",
+          };
+        });
+
+        this.initRows = rows;
+        if (!this.initChiefAddr || !rows.some((r) => r.address === this.initChiefAddr)) {
+          const chiefMatch = rows.find(
+            (r) =>
+              r.where.toLowerCase().startsWith("chief") ||
+              r.initialName.toLowerCase() === "chief",
+          );
+          this.initChiefAddr = chiefMatch?.address ?? rows[0]?.address ?? null;
+        }
+      } catch (err) {
+        this.initError = String(err?.message ?? err ?? "Failed to load terminals");
+      } finally {
+        this.initLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  applyInit(cx) {
+    if (this.initApplying || this.initLoading) return;
+    this.initApplying = true;
+    this.initError = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const panelSnapshots = [];
+        let chiefNewlyLaunched = false;
+        let chiefCli = "";
+
+        for (const row of this.initRows) {
+          const input = this.initInputs.get(row.address);
+          const nextName = (input ? input.value() : row.initialName).trim();
+
+          if (row.paneId && nextName !== row.initialName) {
+            await run("pane.rename", { pane: row.paneId, name: nextName });
+          }
+
+          let activeCli = row.isRunningLlm ? row.runningLlmName : row.selectedCli;
+          if (!row.isRunningLlm && row.selectedCli) {
+            await hc(["send", row.address, row.selectedCli]);
+            if (row.address === this.initChiefAddr) {
+              chiefNewlyLaunched = true;
+            }
+          }
+
+          if (row.address === this.initChiefAddr) {
+            chiefCli = activeCli;
+          }
+
+          panelSnapshots.push({
+            address: row.address,
+            name: nextName || row.initialName,
+            cli: activeCli || "shell",
+            cwd: row.cwd,
+          });
+        }
+
+        if (this.initChiefAddr) {
+          if (chiefNewlyLaunched) {
+            if (chiefCli.toLowerCase().includes("cline")) {
+              await cx.sleep(3000);
+            } else {
+              await Promise.race([
+                hc(["wait", this.initChiefAddr]).catch(() => null),
+                cx.sleep(15000),
+              ]);
+              await cx.sleep(800);
+            }
+          }
+
+          const prompt = buildChiefPrompt({
+            chiefAddr: this.initChiefAddr,
+            panels: panelSnapshots,
+            summaryPath: `${appHome()}/chief-summary.json`,
+          });
+          await hc(["send", this.initChiefAddr, prompt]);
+        }
+
+        this.initApplying = false;
+        this.close();
+      } catch (err) {
+        this.initApplying = false;
+        this.initError = String(err?.message ?? err ?? "Apply failed");
+        cx.notify();
+      }
+    });
+  }
+
+  renderInitDialog(t) {
+    return v_flex()
+      .id("cm-init-root")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => this.key(e, cx))
+      .w_full()
+      .h_full()
+      .min_h(0)
+      .p(12)
+      .gap(8)
+      .bg(t.chrome)
+      .text_color(t.foreground)
+      // Header
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(svg(I("server")).size(14).text_color(t.accent))
+          .child(div().text_size(13).font_semibold().child("Init Cross-Machine Session"))
+          .child(div().flex_1())
+          .child(this.btn(t, "cm-init-refresh", this.initLoading ? "…" : "Refresh", (cx) => this.loadInitData(cx)))
+          .child(this.btn(t, "cm-init-close", "Esc", () => this.close())),
+      )
+      .when(Boolean(this.initError), (el) =>
+        el.child(
+          div()
+            .px(8)
+            .py(5)
+            .rounded(6)
+            .bg(t.blocked + "22")
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.initError),
+        ),
+      )
+      // Body
+      .child(
+        v_flex()
+          .id("cm-init-list")
+          .flex_1()
+          .min_h(0)
+          .gap(6)
+          .overflow_y_scroll()
+          .when(this.initLoading && this.initRows.length === 0, (el) =>
+            el.child(div().p(12).text_size(11).text_color(t.dim).child("Loading live terminals…")),
+          )
+          .when(!this.initLoading && this.initRows.length === 0, (el) =>
+            el.child(div().p(12).text_size(11).text_color(t.dim).child("No live terminals found.")),
+          )
+          .children(
+            this.initRows.map((row, idx) => {
+              const isChief = this.initChiefAddr === row.address;
+              const inputState = this.initInputs.get(row.address);
+              return v_flex()
+                .id(`cm-init-row-${idx}`)
+                .p(8)
+                .gap(5)
+                .rounded(8)
+                .bg(t.surface)
+                .border_1()
+                .border_color(isChief ? t.accent : t.border)
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .min_w(0)
+                    // Chief single-select radio toggle
+                    .child(
+                      h_flex()
+                        .id(`cm-init-chief-${idx}`)
+                        .gap(4)
+                        .px(6)
+                        .py(2)
+                        .rounded(5)
+                        .bg(isChief ? t.accent + "24" : t.raised)
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          this.initChiefAddr = isChief ? null : row.address;
+                          cx.notify();
+                        })
+                        .child(
+                          div()
+                            .size(9)
+                            .rounded(5)
+                            .border_1()
+                            .border_color(isChief ? t.accent : t.dim)
+                            .bg(isChief ? t.accent : "transparent"),
+                        )
+                        .child(
+                          div()
+                            .text_size(10.5)
+                            .font_semibold()
+                            .text_color(isChief ? t.accent : t.muted)
+                            .child("Chief"),
+                        ),
+                    )
+                    .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(row.address))
+                    .when(Boolean(row.where), (el) => el.child(this.pill(t, row.where, t.dim)))
+                    .child(div().flex_1())
+                    .when(Boolean(inputState), (el) =>
+                      el.child(
+                        div()
+                          .w(165)
+                          .px(6)
+                          .py(2)
+                          .rounded(5)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(t.border)
+                          .child(new Input(inputState)),
+                      ),
+                    ),
+                )
+                .when(Boolean(row.cwd), (el) =>
+                  el.child(div().truncate().text_size(10).text_color(t.dim).child(row.cwd)),
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .flex_wrap()
+                    .items_center()
+                    .when(row.isRunningLlm, (el) =>
+                      el
+                        .child(this.pill(t, `Running: ${row.runningLlmName}`, t.done))
+                        .when(Boolean(row.runningStatus), (sub) =>
+                          sub.child(this.pill(t, STATUS_LABEL[row.runningStatus] ?? row.runningStatus, t[row.runningStatus] ?? t.muted)),
+                        ),
+                    )
+                    .when(!row.isRunningLlm, (el) =>
+                      el
+                        .child(div().text_size(10).text_color(t.muted).child("Launch CLI:"))
+                        .children(
+                          this.initCliChoices.map((choice, cIdx) =>
+                            this.btn(
+                              t,
+                              `cm-init-cli-${idx}-${cIdx}`,
+                              choice.label,
+                              (cx) => {
+                                row.selectedCli = choice.cmd;
+                                cx.notify();
+                              },
+                              { accent: row.selectedCli === choice.cmd },
+                            ),
+                          ),
+                        ),
+                    ),
+                );
+            }),
+          ),
+      )
+      // Footer
+      .child(
+        h_flex()
+          .gap(6)
+          .pt(4)
+          .items_center()
+          .child(
+            div()
+              .flex_1()
+              .truncate()
+              .text_size(10.5)
+              .text_color(t.muted)
+              .child(this.initChiefAddr ? `Chief: ${this.initChiefAddr}` : "No Chief selected"),
+          )
+          .child(this.btn(t, "cm-init-cancel", "취소 / Esc", () => this.close()))
+          .child(
+            this.btn(
+              t,
+              "cm-init-apply",
+              this.initApplying ? "Applying…" : "확인 / Apply",
+              (cx) => this.applyInit(cx),
+              { accent: true },
+            ),
+          ),
+      );
+  }
+
   render() {
     const t = theme();
+    if (this.isInitMode || props()?.mode === "init") {
+      return this.renderInitDialog(t);
+    }
     const { now, machineRecords, agentByAddr, termByAddr, paneByTerminal } = this.buildModel();
     const totalAgents = machineRecords.reduce((n, m) => n + m.agents.length, 0);
     const totalWorking = machineRecords.reduce((n, m) => n + m.counts.working, 0);
@@ -578,6 +932,11 @@ export default class CrossMachine extends View {
           .when(totalBlocked > 0, (el) => el.child(this.pill(t, `${totalBlocked}!`, t.blocked)))
           .child(div().flex_1())
           .child(this.btn(t, "cm-refresh", this.refreshing ? "…" : "Refresh", (cx) => this.refreshAll(cx)))
+          .child(
+            this.btn(t, "cm-init", "Init", () =>
+              openOverlay({ mod: "cross-machine", kind: "dialog", width: 720, height: 560, props: { mode: "init" } }),
+            ),
+          )
           .when(Boolean(props()?.overlay), (el) =>
             el.child(this.btn(t, "cm-close", "Esc", () => this.close())),
           ),
