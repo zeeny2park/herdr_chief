@@ -871,13 +871,20 @@ export default class CrossMachine extends View {
                       el.child(
                         div()
                           .w(165)
+                          .h(26)
                           .px(6)
-                          .py(2)
                           .rounded(5)
                           .bg(t.background)
                           .border_1()
                           .border_color(t.border)
-                          .child(new Input(inputState)),
+                          .flex()
+                          .items_center()
+                          .child(
+                            Input.new(inputState)
+                              .w_full()
+                              .text_size(11)
+                              .text_color(t.foreground),
+                          ),
                       ),
                     ),
                 )
