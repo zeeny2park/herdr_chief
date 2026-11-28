@@ -36,6 +36,7 @@ import {
   formatLaunchCommand,
   parseTokensFromOutput,
   buildCliChoices,
+  clearCommandForCli,
   buildChiefPrompt,
 } from "./chief.js";
 
@@ -79,6 +80,7 @@ export default class CrossMachine extends View {
     this.initChiefAddr = null;
     this.initCliChoices = [];
     this.initInputs = new Map();
+    this.initClearChiefContext = true;
 
     try {
       this.changed = JSON.parse(localStorage.getItem("cm_changed") ?? "{}");
@@ -1013,6 +1015,18 @@ export default class CrossMachine extends View {
               ]);
               await cx.sleep(800);
             }
+          } else if (this.initClearChiefContext) {
+            const clearCmd = clearCommandForCli(chiefCli);
+            await hc(["send", this.initChiefAddr, clearCmd]);
+            if (chiefCli.toLowerCase().includes("cline")) {
+              await cx.sleep(1500);
+            } else {
+              await Promise.race([
+                hc(["wait", this.initChiefAddr]).catch(() => null),
+                cx.sleep(8000),
+              ]);
+              await cx.sleep(500);
+            }
           }
 
           const prompt = buildChiefPrompt({
@@ -1218,6 +1232,43 @@ export default class CrossMachine extends View {
               .text_size(10.5)
               .text_color(t.muted)
               .child(this.initChiefAddr ? `Chief: ${this.initChiefAddr}` : "No Chief selected"),
+          )
+          .child(
+            h_flex()
+              .id("cm-init-clear-ctx")
+              .gap(5)
+              .px(7)
+              .py(3)
+              .rounded(5)
+              .bg(t.raised)
+              .items_center()
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.initClearChiefContext = !this.initClearChiefContext;
+                cx.notify();
+              })
+              .child(
+                h_flex()
+                  .size(12)
+                  .rounded(3)
+                  .border_1()
+                  .border_color(this.initClearChiefContext ? t.accent : t.dim)
+                  .items_center()
+                  .justify_center()
+                  .when(this.initClearChiefContext, (el) =>
+                    el
+                      .bg(t.accent)
+                      .child(svg(I("check")).size(9).flex_none().text_color(t.accent_foreground)),
+                  ),
+              )
+              .child(
+                div()
+                  .text_size(10.5)
+                  .font_medium()
+                  .text_color(this.initClearChiefContext ? t.foreground : t.muted)
+                  .child("Clear Chief context"),
+              ),
           )
           .child(this.btn(t, "cm-init-cancel", "취소 / Esc", () => this.close()))
           .child(

@@ -406,6 +406,14 @@ export function buildCliChoices(knownList) {
   return choices;
 }
 
+export function clearCommandForCli(cliName) {
+  const s = String(cliName ?? "").trim().toLowerCase();
+  if (s === "pi" || s.startsWith("pi ") || /(?:^|[\\/])pi(?:\.|$)/.test(s)) {
+    return "/new";
+  }
+  return "/clear";
+}
+
 export function buildChiefPrompt({ chiefAddr, chiefOs, panels }) {
   const isWin = chiefOs === "windows";
   const summaryPath = isWin
@@ -442,6 +450,7 @@ export function buildChiefPrompt({ chiefAddr, chiefOs, panels }) {
     "",
     `4. Chief Summary 갱신 규칙 (${summaryPath}):`,
     "   - 작업 상태 변경 또는 단계 완료 시마다 chief-summary.json을 갱신하라.",
+    `   - chief-summary.json을 갱신할 때는 반드시 현재 디스크의 파일(${summaryPath})을 먼저 읽어서 최신 history[]를 기준으로 유지·누적하고, 이전 대화 컨텍스트에 남아 있던 history[]로 덮어쓰지 말라(UI에서 삭제된 항목이 복원되지 않도록 주의).`,
     "   - Latest 탭: updated_at, chief, headline, summary, items[{task, owner, status, note}] 를 최신 상태로 유지한다.",
     "   - History 탭: 완료된 주요 작업은 기존 history[] 를 보존하면서 {task, agent, tokens, repo, branch, status, updated_at} 항목을 누적 기록한다.",
   ].join("\n");
