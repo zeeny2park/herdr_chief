@@ -360,6 +360,9 @@ export default class CrossMachine extends View {
                   history.map((it, idx) => {
                     const tok = formatTokens(it.tokens);
                     const col = t[it.status] ?? t.muted;
+                    const repoLabel = it.repo
+                      ? (it.branch ? `${it.repo} (${it.branch})` : it.repo)
+                      : (it.branch ? `(${it.branch})` : "");
                     return v_flex()
                       .id(`cm-hist-item-${idx}`)
                       .px(7)
@@ -375,6 +378,16 @@ export default class CrossMachine extends View {
                           .when(Boolean(it.status), (r) => r.child(this.pill(t, it.status, col)))
                           .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(it.task || "(untitled)"))
                           .when(Boolean(tok), (r) => r.child(this.pill(t, `${tok} tok`, t.accent))),
+                      )
+                      .when(Boolean(repoLabel), (r) =>
+                        r.child(
+                          h_flex()
+                            .gap(4)
+                            .items_center()
+                            .min_w(0)
+                            .child(svg(I("git-branch")).size(10).flex_none().text_color(t.dim))
+                            .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.muted).child(repoLabel)),
+                        ),
                       )
                       .when(Boolean(it.agent || it.updated_at), (r) =>
                         r.child(

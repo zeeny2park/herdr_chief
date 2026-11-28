@@ -35,13 +35,17 @@ function normHistoryItem(it) {
   const tokens = it.tokens ?? "";
   const status = it.status ? String(it.status) : "";
   const updated_at = it.updated_at ? String(it.updated_at) : "";
-  if (!task && !agent && tokens === "") return null;
+  const repo = it.repo ? String(it.repo).trim() : "";
+  const branch = it.branch ? String(it.branch).trim() : "";
+  if (!task && !agent && tokens === "" && !repo) return null;
   return {
     task: String(task),
     agent: String(agent),
     tokens,
     status,
     updated_at,
+    repo,
+    branch,
   };
 }
 

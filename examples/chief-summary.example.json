@@ -22,6 +22,8 @@
       "task": "Initial cross-machine monitor mod",
       "agent": "claude (t7)",
       "tokens": 18400,
+      "repo": "zeeny2park/herdr_chief",
+      "branch": "main",
       "status": "done",
       "updated_at": "2026-11-28 12:44"
     },
@@ -29,6 +31,8 @@
       "task": "Panel toggle integration (tabs-chief + chief layout)",
       "agent": "codex (vps/t1)",
       "tokens": 12400,
+      "repo": "zeeny2park/herdr_chief",
+      "branch": "feat/panel-toggle",
       "status": "done",
       "updated_at": "2026-11-28 13:13"
     }

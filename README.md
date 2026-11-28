@@ -111,6 +111,8 @@ See [`examples/chief-summary.example.json`](examples/chief-summary.example.json)
       "task": "Completed milestone",
       "agent": "claude (t7)",
       "tokens": 18400,
+      "repo": "zeeny2park/herdr_chief",
+      "branch": "main",
       "status": "done",
       "updated_at": "2026-11-28 12:44"
     }
@@ -128,7 +130,7 @@ When assigning an LLM CLI session as your **Chief** (orchestrator across local a
 
 - Ask the Chief agent to update `~/.config/herdr-app/chief-summary.json` (Windows: `%USERPROFILE%\.config\herdr-app\chief-summary.json`) whenever a task state changes or a milestone finishes.
 - **`Latest` tab**: Keep `updated_at`, `chief`, `headline`, `summary`, and `items[]` (`task`, `owner`, `status`, `note`) current for active work.
-- **`History` tab**: Append completed major tasks to `history[]` (`task`, `agent`, `tokens`, `status`, `updated_at`)—or write them to `chief-history.json`—preserving previous entries.
+- **`History` tab**: Append completed major tasks to `history[]` (`task`, `agent`, `tokens`, optional `repo` and `branch`, `status`, `updated_at`)—or write them to `chief-history.json`—preserving previous entries.
 
 ### 2. Working with Non-Standard CLIs (e.g., Cline / No OSC 7501)
 
