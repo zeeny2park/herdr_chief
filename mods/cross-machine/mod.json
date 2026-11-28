@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Cross-Machine",
+  "focusable": true,
+  "overlay": {
+    "kind": "window",
+    "key": "cross-machine",
+    "keep": true,
+    "width": 780,
+    "height": 600
+  },
+  "palette": [
+    {
+      "title": "Cross-Machine Orchestrator",
+      "command": "mod.open",
+      "args": { "name": "cross-machine" },
+      "words": "cross machine remote orchestrator agents terminals hc"
+    }
+  ]
+}

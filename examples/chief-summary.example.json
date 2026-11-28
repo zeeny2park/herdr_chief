@@ -1,0 +1,36 @@
+{
+  "updated_at": "2026-11-28T13:45:00+09:00",
+  "chief": "t1",
+  "headline": "Cross-machine build & verification in progress",
+  "summary": "Local worker is updating the UI mod while the remote VPS worker runs integration tests.",
+  "items": [
+    {
+      "task": "Implement Chief Summary Latest/History tabs",
+      "owner": "t7",
+      "status": "done",
+      "note": "herdr-app check passed"
+    },
+    {
+      "task": "Run remote API test suite",
+      "owner": "vps/t1",
+      "status": "working",
+      "note": "Running pytest on staging branch"
+    }
+  ],
+  "history": [
+    {
+      "task": "Initial cross-machine monitor mod",
+      "agent": "claude (t7)",
+      "tokens": 18400,
+      "status": "done",
+      "updated_at": "2026-11-28 12:44"
+    },
+    {
+      "task": "Panel toggle integration (tabs-chief + chief layout)",
+      "agent": "codex (vps/t1)",
+      "tokens": 12400,
+      "status": "done",
+      "updated_at": "2026-11-28 13:13"
+    }
+  ]
+}
