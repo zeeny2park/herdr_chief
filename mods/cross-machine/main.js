@@ -509,6 +509,7 @@ export default class CrossMachine extends View {
     const fg = opts.accent ? t.accent_foreground : t.foreground;
     return div()
       .id(id)
+      .flex_none()
       .px(7)
       .py(2)
       .rounded(5)
@@ -537,6 +538,7 @@ export default class CrossMachine extends View {
 
     return v_flex()
       .id("cm-chief-summary")
+      .min_w(0)
       .p(9)
       .gap(6)
       .rounded(8)
@@ -546,10 +548,10 @@ export default class CrossMachine extends View {
       .child(
         h_flex()
           .gap(5)
+          .min_w(0)
           .items_center()
           .child(svg(I("file-text")).size(13).flex_none().text_color(t.accent))
-          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Chief Summary"))
-          .child(div().flex_1())
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child("Chief Summary"))
           .child(this.btn(t, "cm-sum-tab-latest", "Latest", (cx) => { this.summaryTab = "latest"; cx.notify(); }, { accent: this.summaryTab === "latest" }))
           .child(this.btn(t, "cm-sum-tab-history", history.length ? `History (${history.length})` : "History", (cx) => { this.summaryTab = "history"; cx.notify(); }, { accent: this.summaryTab === "history" })),
       )
@@ -567,15 +569,25 @@ export default class CrossMachine extends View {
             sub.child(
               h_flex()
                 .gap(6)
+                .min_w(0)
+                .flex_wrap()
                 .items_center()
                 .when(Boolean(s?.chief), (row) => row.child(this.pill(t, s.chief, t.accent)))
                 .when(Boolean(s?.source?.path), (row) =>
                   row.child(
-                    this.pill(
-                      t,
-                      s.source.machine ? `${s.source.machine}:${s.source.path}` : s.source.path,
-                      t.dim,
-                    ),
+                    div()
+                      .min_w(0)
+                      .max_w(220)
+                      .truncate()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.dim + "1c")
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(t.dim)
+                      .tooltip(s.source.machine ? `${s.source.machine}:${s.source.path}` : s.source.path)
+                      .child(s.source.machine ? `${s.source.machine}:chief-summary.json` : "chief-summary.json"),
                   ),
                 )
                 .when(Boolean(s?.updated_at), (row) => row.child(div().text_size(10).text_color(t.dim).child(s.updated_at))),
@@ -1576,8 +1588,10 @@ export default class CrossMachine extends View {
       .child(
         h_flex()
           .gap(6)
+          .min_w(0)
+          .flex_wrap()
           .items_center()
-          .child(svg(I("server")).size(14).text_color(t.accent))
+          .child(svg(I("server")).size(14).flex_none().text_color(t.accent))
           .child(div().text_size(13).font_semibold().child("Chief"))
           .child(this.iconPill(t, "server", machineRecords.length, t.dim, `Machines: ${machineRecords.length}`, "cm-h-machines"))
           .child(this.iconPill(t, "terminal", totalAgents, t.muted, `Active Agents: ${totalAgents}`, "cm-h-agents"))
@@ -1595,44 +1609,6 @@ export default class CrossMachine extends View {
             el.child(div().text_size(10).text_color(t.dim).child(updatedLabel)),
           )
           .child(div().flex_1())
-          .child(
-            h_flex()
-              .id("cm-auto-approval")
-              .gap(5)
-              .px(7)
-              .py(3)
-              .rounded(5)
-              .bg(this.autoApproval ? t.accent + "20" : t.raised)
-              .border_1()
-              .border_color(this.autoApproval ? t.accent : t.border)
-              .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.toggleAutoApproval(cx);
-              })
-              .child(
-                h_flex()
-                  .size(12)
-                  .rounded(3)
-                  .border_1()
-                  .border_color(this.autoApproval ? t.accent : t.dim)
-                  .items_center()
-                  .justify_center()
-                  .when(this.autoApproval, (el) =>
-                    el
-                      .bg(t.accent)
-                      .child(svg(I("check")).size(9).flex_none().text_color(t.accent_foreground)),
-                  ),
-              )
-              .child(
-                div()
-                  .text_size(10.5)
-                  .font_medium()
-                  .text_color(this.autoApproval ? t.foreground : t.muted)
-                  .child("Auto Approval"),
-              ),
-          )
           .child(this.btn(t, "cm-refresh", this.refreshing ? "…" : "Refresh", (cx) => this.refreshAll(cx)))
           .child(
             this.btn(t, "cm-init", "Init", () =>
@@ -1648,14 +1624,16 @@ export default class CrossMachine extends View {
         v_flex()
           .id("cm-scroll")
           .flex_1()
+          .min_w(0)
           .min_h(0)
           .gap(8)
           .overflow_y_scroll()
           .child(this.renderChiefSummary(t))
-          // Machine filter bar
+          // Machine filter bar & Auto Approval toggle (above terminal list)
           .child(
             h_flex()
               .gap(4)
+              .min_w(0)
               .flex_wrap()
               .items_center()
               .child(this.btn(t, "cm-f-all", "All", (cx) => { this.filterMachine = "__all__"; cx.notify(); }, { accent: this.filterMachine === "__all__" }))
@@ -1665,6 +1643,46 @@ export default class CrossMachine extends View {
                     accent: this.filterMachine === m.key,
                   }),
                 ),
+              )
+              .child(div().flex_1())
+              .child(
+                h_flex()
+                  .id("cm-auto-approval")
+                  .flex_none()
+                  .gap(5)
+                  .px(7)
+                  .py(3)
+                  .rounded(5)
+                  .bg(this.autoApproval ? t.accent + "20" : t.raised)
+                  .border_1()
+                  .border_color(this.autoApproval ? t.accent : t.border)
+                  .items_center()
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.toggleAutoApproval(cx);
+                  })
+                  .child(
+                    h_flex()
+                      .size(12)
+                      .rounded(3)
+                      .border_1()
+                      .border_color(this.autoApproval ? t.accent : t.dim)
+                      .items_center()
+                      .justify_center()
+                      .when(this.autoApproval, (el) =>
+                        el
+                          .bg(t.accent)
+                          .child(svg(I("check")).size(9).flex_none().text_color(t.accent_foreground)),
+                      ),
+                  )
+                  .child(
+                    div()
+                      .text_size(10.5)
+                      .font_medium()
+                      .text_color(this.autoApproval ? t.foreground : t.muted)
+                      .child("Auto Approval"),
+                  ),
               ),
           )
           .children(visibleRecords.map((m) => this.renderMachineSection(t, m, now, agentByAddr, termByAddr, paneByTerminal))),
