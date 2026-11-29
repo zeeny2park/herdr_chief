@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax check
+        run: |
+          node --check mods/cross-machine/lib.js
+          node --check mods/cross-machine/chief.js
+          node --check mods/cross-machine/main.js
+          node --check mods/tabs-chief/main.js
+      - name: Run unit tests
+        run: node --test tests/cross-machine.test.mjs
+      - name: Validate JSON files
+        run: |
+          node -e 'JSON.parse(require("fs").readFileSync("layouts/chief.json","utf8"))'
+          node -e 'JSON.parse(require("fs").readFileSync("examples/chief-summary.example.json","utf8"))'
+          node -e 'JSON.parse(require("fs").readFileSync("mods/cross-machine/mod.json","utf8"))'
+          node -e 'JSON.parse(require("fs").readFileSync("mods/tabs-chief/mod.json","utf8"))'

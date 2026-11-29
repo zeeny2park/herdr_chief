@@ -61,30 +61,65 @@ export default class Tabs extends View {
 
   // The side panel is remembered per space: switching shows that space's choice
   // (closed if it never had one), and opening or closing it records it.
-  syncPanel(space, panel, body, enabled) {
-    if (!space || !panel) return;
+  computePanelSync(space, panel, body, enabled) {
+    if (!space || !panel) return null;
     const now = panel.hidden ? null : body?.active ?? null;
     if (space.id !== this.space) {
       const first = this.space === undefined;
-      this.space = space.id; this.pending = null;
+      this.space = space.id;
+      this.pending = null;
       if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
+        const stored = this.panels[space.id] ?? null;
+        const want = enabled.includes(stored) ? stored : null;
         if (want !== now) {
           this.pending = { want, until: Date.now() + 1000 };
-          if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
-          else run("layout.hide", { id: "panel" });
-          return;
+          return { action: want ? "show" : "hide", want, spaceId: space.id };
         }
       }
     }
     // Until the restore lands (or something else won), the old state isn't a choice.
     if (this.pending) {
-      if (this.pending.want !== now && Date.now() < this.pending.until) return;
+      if (this.pending.want !== now && Date.now() < this.pending.until) return null;
       this.pending = null;
     }
-    if (this.panels[space.id] === now) return;
-    this.panels[space.id] = now;
-    localStorage.setItem("panels", JSON.stringify(this.panels));
+    if (this.panels[space.id] === now) return null;
+    return { action: "persist", now, spaceId: space.id };
+  }
+
+  schedulePanelSync(space, panel, body, enabled) {
+    const op = this.computePanelSync(space, panel, body, enabled);
+    if (!op) return;
+    this.pendingSyncOp = op;
+    if (this.syncScheduled) return;
+    this.syncScheduled = true;
+    queueMicrotask(() => {
+      this.syncScheduled = false;
+      const latest = this.pendingSyncOp;
+      this.pendingSyncOp = null;
+      if (!latest) return;
+      if (latest.action === "show") {
+        const sig = `show:${latest.spaceId}:${latest.want}`;
+        if (this.lastPanelCommand === sig) return;
+        this.lastPanelCommand = sig;
+        run("layout.select", { stack: "panel-body", child: latest.want });
+        run("layout.show", { id: "panel" });
+        return;
+      }
+      if (latest.action === "hide") {
+        const sig = `hide:${latest.spaceId}`;
+        if (this.lastPanelCommand === sig) return;
+        this.lastPanelCommand = sig;
+        run("layout.hide", { id: "panel" });
+        return;
+      }
+      if (latest.action === "persist") {
+        this.lastPanelCommand = null;
+        this.panels[latest.spaceId] = latest.now;
+        try {
+          localStorage.setItem("panels", JSON.stringify(this.panels));
+        } catch { /* ignore storage quota/availability errors */ }
+      }
+    });
   }
 
   render() {
@@ -130,7 +165,7 @@ export default class Tabs extends View {
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
-    this.syncPanel(space, panel, body, [...enabled, "cross-machine"]);
+    this.schedulePanelSync(space, panel, body, [...enabled, "cross-machine"]);
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)

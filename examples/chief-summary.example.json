@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "updated_at": "2026-11-28T13:45:00+09:00",
   "chief": "t1",
   "headline": "Cross-machine build & verification in progress",
@@ -19,6 +20,7 @@
   ],
   "history": [
     {
+      "id": "hist-init-cross-machine-001",
       "task": "Initial cross-machine monitor mod",
       "agent": "claude (t7)",
       "tokens": 18400,
@@ -28,6 +30,7 @@
       "updated_at": "2026-11-28 12:44"
     },
     {
+      "id": "hist-panel-toggle-002",
       "task": "Panel toggle integration (tabs-chief + chief layout)",
       "agent": "codex (vps/t1)",
       "tokens": 12400,

@@ -34,11 +34,25 @@ import {
   inferOsFromCwd,
   parseUnameOs,
   formatLaunchCommand,
+  chiefLaunchArgvForCli,
   parseTokensFromOutput,
   defaultCliProg,
   buildCliChoices,
   clearCommandForCli,
+  shouldWaitForCliTurn,
   buildChiefPrompt,
+  approvalKeysForTerminal,
+  shouldAutoApproveTerminal,
+  isTerminalBlocked,
+  extractAgentWorkState,
+  extractStructuredTokens,
+  computeSessionTimestamp,
+  DEFAULT_CLEAR_CHIEF_CONTEXT,
+  selectDefaultChiefAddr,
+  validateChiefApply,
+  resolveChiefTrackedItem,
+  computeMachineAgentCounts,
+  resolveTerminalViewModel,
 } from "./chief.js";
 
 const I = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -49,6 +63,8 @@ const STATUS_LABEL = {
   idle: "Idle",
   finished: "Finished",
   live: "Live",
+  error: "Error",
+  unknown: "Unknown",
 };
 
 function programIcon(prog, size, color) {
@@ -73,6 +89,14 @@ export default class CrossMachine extends View {
     this.folded = new Set();
     this.hcDetailsByAddr = new Map();
     this.hcTermsByAddr = new Map();
+    this.lastUpdatedAt = null;
+    this.autoApprovalInFlight = new Set();
+    this.autoApprovalAttempts = new Map();
+    try {
+      this.autoApproval = localStorage.getItem("cm_auto_approval") === "true";
+    } catch {
+      this.autoApproval = false;
+    }
 
     this.initLoading = false;
     this.initApplying = false;
@@ -81,7 +105,7 @@ export default class CrossMachine extends View {
     this.initChiefAddr = null;
     this.initCliChoices = [];
     this.initInputs = new Map();
-    this.initClearChiefContext = true;
+    this.initClearChiefContext = DEFAULT_CLEAR_CHIEF_CONTEXT;
 
     try {
       this.changed = JSON.parse(localStorage.getItem("cm_changed") ?? "{}");
@@ -104,6 +128,13 @@ export default class CrossMachine extends View {
         if (window()?.visible === false) return;
         this.refreshAll(cx);
       });
+
+      // Fast 2.5s polling for Auto Approval (also runs when overlay is hidden).
+      cx.timer.every(2500, (cx) => {
+        if (!this.autoApproval) return;
+        this.processAutoApprovals(cx);
+        if (!this.refreshing) this.refreshMachines(cx);
+      });
     }
 
     cx.spawn(async (cx) => {
@@ -117,12 +148,18 @@ export default class CrossMachine extends View {
     });
   }
 
-  trackAgents(list, now) {
+  trackAgents(list, now, termByAddr = null) {
     let dirty = false;
     for (const a of list) {
       const s = a.status === "done" ? "idle" : a.status;
-      if (this.changed[a.address]?.s === s) continue;
-      this.changed[a.address] = { s, at: now };
+      const term = termByAddr?.get(a.address) ?? null;
+      const hcTerm = this.hcTermsByAddr?.get(a.address) ?? null;
+      const getInfo = this.hcDetailsByAddr?.get(a.address) ?? null;
+      const createdMs = term?.created_ms ?? hcTerm?.created_ms ?? getInfo?.created_ms ?? 0;
+      const prev = this.changed[a.address];
+      const identityChanged = Boolean(prev?.createdMs && createdMs && prev.createdMs !== createdMs);
+      if (!identityChanged && prev?.s === s) continue;
+      this.changed[a.address] = { s, at: now, createdMs };
       dirty = true;
     }
     if (!dirty) return;
@@ -139,6 +176,80 @@ export default class CrossMachine extends View {
     this.refreshMachines(cx);
     this.refreshSummary(cx);
     this.refreshWindowHeight(cx);
+  }
+
+  toggleAutoApproval(cx) {
+    this.autoApproval = !this.autoApproval;
+    try {
+      localStorage.setItem("cm_auto_approval", this.autoApproval ? "true" : "false");
+    } catch { /* ignore */ }
+    if (this.autoApproval) {
+      this.processAutoApprovals(cx);
+      if (!this.refreshing) this.refreshMachines(cx);
+    }
+    cx.notify();
+  }
+
+  processAutoApprovals(cx) {
+    if (!this.autoApproval || checking()) return;
+
+    const now = Date.now();
+    const agentByAddr = new Map();
+    for (const a of agents()) agentByAddr.set(a.address, a);
+    const termByAddr = new Map();
+    for (const tm of terminals()) termByAddr.set(tm.address, tm);
+    const paneByTerminal = new Map();
+    for (const p of panes()) if (p.terminal) paneByTerminal.set(p.terminal, p);
+
+    const allAddrs = new Set([
+      ...agentByAddr.keys(),
+      ...termByAddr.keys(),
+      ...(this.hcTermsByAddr?.keys() ?? []),
+    ]);
+
+    for (const addr of allAddrs) {
+      const hcTerm = this.hcTermsByAddr?.get(addr) ?? null;
+      const agent = agentByAddr.get(addr) ?? null;
+      const term = termByAddr.get(addr) ?? null;
+      const pane = paneByTerminal.get(addr) ?? null;
+      const getInfo = this.hcDetailsByAddr?.get(addr) ?? null;
+
+      if (!isTerminalBlocked({ hcTerm, agent, term, pane, getInfo })) {
+        this.autoApprovalAttempts.delete(addr);
+        continue;
+      }
+
+      if (this.autoApprovalInFlight.has(addr)) continue;
+
+      const statusMs = getInfo?.status_ms ?? null;
+      const msg = getInfo?.status?.msg ?? "";
+      const lastAttempt = this.autoApprovalAttempts.get(addr) ?? null;
+      if (!shouldAutoApproveTerminal({ now, lastAttempt, statusMs, msg })) {
+        continue;
+      }
+
+      this.autoApprovalInFlight.add(addr);
+      this.autoApprovalAttempts.set(addr, { at: now, statusMs, msg });
+
+      cx.spawn(async (cx) => {
+        try {
+          const readRes = await Promise.race([
+            hc(["read", addr]).catch(() => null),
+            cx.sleep(800).then(() => null),
+          ]);
+          if (readRes?.code !== 0) return;
+          const screenText = readRes.stdout ?? "";
+          const keys = approvalKeysForTerminal({ statusMsg: msg, screenText });
+          if (!keys || keys.length === 0) return;
+          await Promise.race([
+            hc(["keys", addr, ...keys]).catch(() => null),
+            cx.sleep(1500).then(() => null),
+          ]);
+        } finally {
+          this.autoApprovalInFlight.delete(addr);
+        }
+      });
+    }
   }
 
   refreshWindowHeight(cx) {
@@ -167,7 +278,23 @@ export default class CrossMachine extends View {
 
   refreshSummary(cx) {
     cx.spawn(async (cx) => {
-      this.chiefSummary = await readChiefSummary().catch(() => null);
+      const remoteMachine =
+        this.filterMachine && this.filterMachine !== "__all__" && this.filterMachine !== "local"
+          ? this.filterMachine
+          : null;
+      this.chiefSummary = remoteMachine
+        ? await readChiefSummary(remoteMachine).catch((err) => ({
+            kind: "error",
+            source: { machine: remoteMachine, path: "~/.config/herdr-app/chief-summary.json", kind: "remote" },
+            error: String(err?.message ?? err ?? "Failed to read remote summary"),
+            history: [],
+          }))
+        : await readChiefSummary().catch((err) => ({
+            kind: "error",
+            source: { machine: null, path: "chief-summary.json", kind: "local" },
+            error: String(err?.message ?? err ?? "Failed to read summary"),
+            history: [],
+          }));
       cx.notify();
     });
   }
@@ -218,18 +345,14 @@ export default class CrossMachine extends View {
           for (const hcTerm of liveTerms) {
             const addr = hcTerm.address;
             nextHcTerms.set(addr, hcTerm);
-            const ag = agentByAddr.get(addr);
-            const tm = termByAddr.get(addr);
-            const progHint = String(tm?.program?.key || tm?.program?.name || hcTerm.agent || "").toLowerCase();
-            if (
-              !ag ||
-              isShellProgram(hcTerm.agent) ||
-              /^(node|node\.exe|python|python3|python\.exe)$/i.test(progHint)
-            ) {
-              needDetails.push(addr);
-            }
+            needDetails.push(addr);
           }
           this.hcTermsByAddr = nextHcTerms;
+          for (const existingAddr of this.hcDetailsByAddr.keys()) {
+            if (!nextHcTerms.has(existingAddr)) {
+              this.hcDetailsByAddr.delete(existingAddr);
+            }
+          }
 
           if (needDetails.length > 0) {
             await Promise.all(
@@ -246,11 +369,13 @@ export default class CrossMachine extends View {
               }),
             );
           }
+          this.lastUpdatedAt = Date.now();
         }
       } catch {
         // Keep last known machine list.
       } finally {
         this.refreshing = false;
+        if (this.autoApproval) this.processAutoApprovals(cx);
         cx.notify();
       }
     });
@@ -284,8 +409,6 @@ export default class CrossMachine extends View {
     const allTerminals = terminals();
     const allPanes = panes();
 
-    this.trackAgents(allAgents, now);
-
     const paneByTerminal = new Map();
     for (const p of allPanes) if (p.terminal) paneByTerminal.set(p.terminal, p);
 
@@ -294,6 +417,8 @@ export default class CrossMachine extends View {
 
     const termByAddr = new Map();
     for (const tm of allTerminals) termByAddr.set(tm.address, tm);
+
+    this.trackAgents(allAgents, now, termByAddr);
 
     const tabNameById = new Map();
     for (const sp of allSpaces) {
@@ -326,8 +451,14 @@ export default class CrossMachine extends View {
       const mSpaces = allSpaces.filter((s) => (s.machine ?? null) === name);
       const mAgents = allAgents.filter((a) => machineOfAddress(a.address) === name);
       const mTerms = liveTerms.filter((t) => machineOfAddress(t.address) === name);
-      const counts = { working: 0, blocked: 0, done: 0, idle: 0 };
-      for (const a of mAgents) if (counts[a.status] != null) counts[a.status]++;
+      const { counts, activeAgents } = computeMachineAgentCounts({
+        mAgents,
+        mTerms,
+        hcTermsByAddr: this.hcTermsByAddr,
+        hcDetailsByAddr: this.hcDetailsByAddr,
+        paneByTerminal,
+        chiefSummary: this.chiefSummary,
+      });
 
       const connState = name === null ? (doc?.layout ?? "ready") : (hcInfo?.state ?? doc?.layout ?? "unknown");
       return {
@@ -338,6 +469,7 @@ export default class CrossMachine extends View {
         version: hcInfo?.version ?? null,
         spaces: mSpaces,
         agents: mAgents,
+        activeAgents,
         terminals: mTerms,
         counts,
       };
@@ -401,7 +533,7 @@ export default class CrossMachine extends View {
     const s = this.chiefSummary;
     const summaryPathHint = joinAppPath(appHome(), "chief-summary.json");
     const history = s?.history ?? [];
-    const hasLatest = Boolean(s && (s.kind === "text" || s.headline || s.summary || s.items?.length));
+    const hasLatest = Boolean(s && (s.kind === "error" || s.kind === "text" || s.headline || s.summary || s.items?.length));
 
     return v_flex()
       .id("cm-chief-summary")
@@ -431,13 +563,33 @@ export default class CrossMachine extends View {
                 .child(`No summary yet (${summaryPathHint})`),
             ),
           )
-          .when(Boolean(s?.chief || s?.updated_at), (sub) =>
+          .when(Boolean(s?.chief || s?.updated_at || s?.source?.path), (sub) =>
             sub.child(
               h_flex()
                 .gap(6)
                 .items_center()
                 .when(Boolean(s?.chief), (row) => row.child(this.pill(t, s.chief, t.accent)))
+                .when(Boolean(s?.source?.path), (row) =>
+                  row.child(
+                    this.pill(
+                      t,
+                      s.source.machine ? `${s.source.machine}:${s.source.path}` : s.source.path,
+                      t.dim,
+                    ),
+                  ),
+                )
                 .when(Boolean(s?.updated_at), (row) => row.child(div().text_size(10).text_color(t.dim).child(s.updated_at))),
+            ),
+          )
+          .when(s?.kind === "error", (sub) =>
+            sub.child(
+              div()
+                .p(7)
+                .rounded(6)
+                .bg((t.error ?? t.blocked) + "1c")
+                .text_size(11)
+                .text_color(t.error ?? t.blocked)
+                .child(s.error || "Failed to read summary"),
             ),
           )
           .when(s?.kind === "text", (sub) =>
@@ -579,28 +731,35 @@ export default class CrossMachine extends View {
     const term = termByAddr.get(addr);
     const pane = paneByTerminal.get(addr);
 
-    const status = agent?.status ?? term?.status ?? null;
-    const prog = agent?.program ?? term?.program ?? item.program ?? null;
     const getInfo = this.hcDetailsByAddr?.get(addr) ?? null;
     const hcTerm = this.hcTermsByAddr?.get(addr) ?? null;
-    const detected = detectLlmFromTerminalInfo({
-      hcAgent: hcTerm?.agent ?? prog?.key ?? prog?.name ?? "",
+    const vm = resolveTerminalViewModel({
+      addr,
       agent,
-      term,
-      pane,
+      terminal: term,
+      hcTerminal: hcTerm,
       getInfo,
+      pane,
+      changedEntry: this.changed[addr],
+      chiefSummary: this.chiefSummary,
+      now,
     });
-    const progName = detected.isRunningLlm
-      ? detected.name
-      : (prog?.name || agent?.app || "");
+    const rawProg = vm.rawProg ?? item.program ?? null;
+    const status = vm.agentStatus || null;
+    const chiefTracked = vm.isChiefTracked;
+    const prog = vm.staleAgentOverlay ? null : rawProg;
+    const progName = vm.isRunningLlm
+      ? vm.cliName
+      : vm.staleAgentOverlay
+        ? vm.fgName
+        : (rawProg?.name || agent?.app || "");
     const tabName = pane?.tab ? (this.tabNameById?.get(pane.tab) ?? "") : "";
     const nonAutoTabName = tabName && !/^\d+$/.test(tabName) ? tabName : "";
     const customName = this.customNames?.[addr] ?? "";
     const labelName =
       term?.name || agent?.pane_name || pane?.name || nonAutoTabName || customName || "";
     const cwd = pane?.cwd ?? term?.cwd ?? spaceFolder ?? "";
-    const sinceAt = this.changed[addr]?.at ?? 0;
-    const elapsed = sinceAt ? formatDuration(now - sinceAt) : "";
+    const elapsed = vm.elapsed;
 
     const isFocused = Boolean(agent?.focused || pane?.focused);
     const dotColor = status ? (t[status] ?? t.dim) : t.dim;
@@ -631,7 +790,15 @@ export default class CrossMachine extends View {
           )
           .when(!progName, (el) => el.child(div().flex_1()))
           .when(Boolean(elapsed), (el) => el.child(div().text_size(10).text_color(t.dim).child(elapsed)))
-          .when(Boolean(status), (el) => el.child(this.pill(t, STATUS_LABEL[status] ?? status, dotColor)))
+          .when(Boolean(status), (el) =>
+            el.child(
+              this.pill(
+                t,
+                chiefTracked ? `${STATUS_LABEL[status] ?? status} (Chief)` : (STATUS_LABEL[status] ?? status),
+                dotColor,
+              ),
+            ),
+          )
           .when(!pane, (el) => el.child(this.pill(t, "bg", t.dim))),
       )
       .when(Boolean(cwd), (el) =>
@@ -686,13 +853,17 @@ export default class CrossMachine extends View {
           .child(svg(I(m.name ? "server" : "monitor")).size(13).text_color(t.foreground))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(m.label))
           .child(this.pill(t, m.connState, connCol))
+          .when(m.counts.error > 0, (el) =>
+            el.child(this.iconPill(t, "x", m.counts.error, t.error ?? t.blocked, `Error: ${m.counts.error}`, `cm-m-${m.key}-error`)),
+          )
           .when(m.counts.blocked > 0, (el) =>
             el.child(this.iconPill(t, "x", m.counts.blocked, t.blocked, `Blocked: ${m.counts.blocked}`, `cm-m-${m.key}-blocked`)),
           )
           .when(m.counts.working > 0, (el) =>
             el.child(this.iconPill(t, "spinner", m.counts.working, t.working, `Working: ${m.counts.working}`, `cm-m-${m.key}-working`)),
           )
-          .child(this.iconPill(t, "terminal", m.terminals.length, t.dim, `Terminals: ${m.terminals.length}`, `cm-m-${m.key}-terms`)),
+          .child(this.iconPill(t, "terminal", m.activeAgents, t.muted, `Active Agents: ${m.activeAgents}`, `cm-m-${m.key}-agents`))
+          .child(this.iconPill(t, "layers", m.terminals.length, t.dim, `Terminals: ${m.terminals.length}`, `cm-m-${m.key}-terms`)),
       )
       .when(!collapsed, (el) =>
         el
@@ -796,6 +967,20 @@ export default class CrossMachine extends View {
         const termByAddr = new Map();
         for (const tm of terminals()) termByAddr.set(tm.address, tm);
 
+        const prevChiefAddr = this.initChiefAddr;
+        const prevSelectedCliByAddr = new Map();
+        for (const r of this.initRows ?? []) {
+          if (r?.address && r.selectedCli) {
+            prevSelectedCliByAddr.set(r.address, r.selectedCli);
+          }
+        }
+        const prevNamesByAddr = new Map();
+        for (const [addr, input] of this.initInputs ?? []) {
+          try {
+            prevNamesByAddr.set(addr, input.value());
+          } catch { /* ignore */ }
+        }
+
         this.releaseInitInputs();
         const now = Date.now();
 
@@ -841,15 +1026,26 @@ export default class CrossMachine extends View {
             nonAutoTabName ||
             customNames[addr] ||
             "";
-          const inputState = InputState.new({ placeholder: "Terminal name", value: initialName });
+          const preservedName = prevNamesByAddr.has(addr) ? prevNamesByAddr.get(addr) : initialName;
+          const inputState = InputState.new({ placeholder: "Terminal name", value: preservedName });
           this.initInputs.set(addr, inputState);
 
           const hcAgent = hcTerm.agent ?? "";
           const cwd = hcTerm.cwd ?? pane?.cwd ?? term?.cwd ?? "";
           const rowOs = osByMachine.get(mKey) ?? inferOsFromCwd(cwd) ?? localOs;
-          const detected = detectLlmFromTerminalInfo({ hcAgent, agent, term, pane, getInfo });
-          const isRunningLlm = detected.isRunningLlm;
-          const runningLlmName = detected.name;
+          const vm = resolveTerminalViewModel({
+            addr,
+            agent,
+            terminal: term,
+            hcTerminal: hcTerm,
+            getInfo,
+            pane,
+            changedEntry: this.changed[addr],
+            chiefSummary: this.chiefSummary,
+            now,
+          });
+          const isRunningLlm = vm.isRunningLlm;
+          const runningLlmName = vm.cliName;
           const runningProg = agent?.program?.icon
             ? agent.program
             : isRunningLlm
@@ -857,32 +1053,26 @@ export default class CrossMachine extends View {
                 ? term.program
                 : defaultCliProg(runningLlmName)
               : null;
-          const runningStatus =
-            agent?.status ?? hcTerm.status ?? getInfo?.status ?? (isRunningLlm ? "live" : "");
+          const runningStatus = vm.agentStatus;
 
-          const sessionName =
-            initialName || hcTerm.where || "";
-          const turnVal = hcTerm.turn ?? getInfo?.turn;
-          const sessionTurn =
-            turnVal != null && Number(turnVal) > 0 ? `turn ${turnVal}` : "";
-          const sinceTs =
-            this.changed[addr]?.at ??
-            hcTerm.status_ms ??
-            getInfo?.status_ms ??
-            term?.created_ms ??
-            hcTerm.created_ms ??
-            getInfo?.created_ms ??
-            0;
-          const sessionElapsed =
-            sinceTs > 0 && sinceTs <= now ? formatDuration(now - sinceTs) : "";
-          const sessionTokens =
-            term?.report?.tokens ?? term?.tokens ?? hcTerm?.tokens ?? agent?.tokens ?? null;
+          const sessionName = initialName || hcTerm.where || "";
+          const sessionTurn = vm.turn != null ? `turn ${vm.turn}` : "";
+          const sessionElapsed = vm.elapsed;
+          const sessionTokens = vm.tokens;
+
+          const cliChoices = choicesByMachine.get(mKey) ?? buildCliChoices([]);
+          const prevSelected = prevSelectedCliByAddr.get(addr) ?? "";
+          const selectedCli =
+            prevSelected && cliChoices.some((c) => !c.disabled && c.cmd === prevSelected)
+              ? prevSelected
+              : "";
 
           return {
             address: addr,
             machine,
             os: rowOs,
             shellAgent: hcAgent,
+            getInfo,
             where: hcTerm.where ?? "",
             cwd,
             paneId: pane?.pane ?? null,
@@ -897,57 +1087,29 @@ export default class CrossMachine extends View {
             sessionTurn,
             sessionElapsed,
             sessionTokens,
-            cliChoices: choicesByMachine.get(mKey) ?? buildCliChoices([]),
-            selectedCli: "",
+            cliChoices,
+            selectedCli,
           };
         });
 
         this.initRows = rows;
-        if (!this.initChiefAddr || !rows.some((r) => r.address === this.initChiefAddr)) {
-          const chiefMatch = rows.find(
-            (r) =>
-              r.where.toLowerCase().startsWith("chief") ||
-              r.initialName.toLowerCase() === "chief",
-          );
-          this.initChiefAddr = chiefMatch?.address ?? rows[0]?.address ?? null;
-        }
+        this.initChiefAddr = selectDefaultChiefAddr({ prevChiefAddr, rows });
 
-        // Non-blocking enrichment for running LLM rows missing elapsed or tokens.
+        // Non-blocking enrichment for running LLM rows missing tokens (reuses already-fetched getInfo).
         for (const row of rows) {
-          if (!row.isRunningLlm) continue;
-          if (row.sessionElapsed && row.sessionTokens != null) continue;
+          if (!row.isRunningLlm || row.sessionTokens != null) continue;
           cx.spawn(async (cx) => {
-            let updated = false;
-            if (!row.sessionElapsed) {
-              const g = await Promise.race([
-                hc(["get", "--json", row.address]).catch(() => null),
-                cx.sleep(1500).then(() => null),
-              ]);
-              if (g?.code === 0) {
-                try {
-                  const info = JSON.parse(g.stdout || "{}");
-                  const ts = info.status_ms ?? info.created_ms ?? 0;
-                  if (ts > 0 && ts <= Date.now()) {
-                    row.sessionElapsed = formatDuration(Date.now() - ts);
-                    updated = true;
-                  }
-                } catch { /* ignore */ }
+            const rd = await Promise.race([
+              hc(["read", "--lines", "8", row.address]).catch(() => null),
+              cx.sleep(1500).then(() => null),
+            ]);
+            if (rd?.code === 0) {
+              const tok = parseTokensFromOutput(rd.stdout);
+              if (tok != null && tok !== "") {
+                row.sessionTokens = tok;
+                cx.notify();
               }
             }
-            if (row.sessionTokens == null) {
-              const rd = await Promise.race([
-                hc(["read", "--lines", "8", row.address]).catch(() => null),
-                cx.sleep(1500).then(() => null),
-              ]);
-              if (rd?.code === 0) {
-                const tok = parseTokensFromOutput(rd.stdout);
-                if (tok != null && tok !== "") {
-                  row.sessionTokens = tok;
-                  updated = true;
-                }
-              }
-            }
-            if (updated) cx.notify();
           });
         }
       } catch (err) {
@@ -961,9 +1123,26 @@ export default class CrossMachine extends View {
 
   applyInit(cx) {
     if (this.initApplying || this.initLoading) return;
+    const chiefCheck = validateChiefApply({ initChiefAddr: this.initChiefAddr, rows: this.initRows });
+    if (!chiefCheck.ok) {
+      this.initError = chiefCheck.error;
+      cx.notify();
+      return;
+    }
     this.initApplying = true;
     this.initError = null;
     cx.notify();
+
+    const assertHcOk = (res, label) => {
+      if (!res || res.code !== 0) {
+        throw new Error(`${label} failed${res?.stderr ? `: ${res.stderr.trim()}` : ""}`);
+      }
+    };
+    const assertRunOk = (res, label) => {
+      if (res && (res.ok === false || (res.code != null && res.code !== 0) || res.error)) {
+        throw new Error(`${label} failed: ${res.error ?? res.stderr ?? "unknown error"}`);
+      }
+    };
 
     cx.spawn(async (cx) => {
       try {
@@ -978,10 +1157,12 @@ export default class CrossMachine extends View {
 
           if (nextName !== row.initialName) {
             if (row.paneId) {
-              await run("pane.rename", { pane: row.paneId, name: nextName });
+              const r = await run("pane.rename", { pane: row.paneId, name: nextName });
+              assertRunOk(r, `pane.rename(${row.address})`);
             }
             if (row.tabId && row.tabPaneCount <= 1) {
-              await run("tab.rename", { id: row.tabId, name: nextName });
+              const r = await run("tab.rename", { id: row.tabId, name: nextName });
+              assertRunOk(r, `tab.rename(${row.address})`);
             }
             this.writeCustomName(row.address, nextName);
           }
@@ -989,11 +1170,17 @@ export default class CrossMachine extends View {
           let activeCli = row.isRunningLlm ? row.runningLlmName : row.selectedCli;
           if (!row.isRunningLlm && row.selectedCli) {
             const choice = row.cliChoices.find((c) => c.cmd === row.selectedCli);
-            const argv = choice?.argv?.length ? choice.argv : [row.selectedCli];
-            const launchCmd = formatLaunchCommand(argv, row.os, row.shellAgent);
+            const baseArgv = choice?.argv?.length ? choice.argv : [row.selectedCli];
+            const isChief = row.address === this.initChiefAddr;
+            const argv = isChief ? chiefLaunchArgvForCli(baseArgv) : baseArgv;
+            const launchCmd = formatLaunchCommand(argv, row.os, row.shellAgent, row.getInfo);
+            if (launchCmd === null) {
+              throw new Error(`Unsupported shell for ${row.address}: ${row.shellAgent || row.os}`);
+            }
             if (launchCmd) {
-              await hc(["send", row.address, launchCmd]);
-              if (row.address === this.initChiefAddr) {
+              const sendRes = await hc(["send", row.address, launchCmd]);
+              assertHcOk(sendRes, `hc send(${row.address})`);
+              if (isChief) {
                 chiefNewlyLaunched = true;
               }
             }
@@ -1015,26 +1202,23 @@ export default class CrossMachine extends View {
 
         if (this.initChiefAddr) {
           if (chiefNewlyLaunched) {
-            if (chiefCli.toLowerCase().includes("cline")) {
-              await cx.sleep(3000);
-            } else {
+            if (shouldWaitForCliTurn(chiefCli)) {
               await Promise.race([
                 hc(["wait", this.initChiefAddr]).catch(() => null),
                 cx.sleep(15000),
               ]);
-              await cx.sleep(800);
             }
           } else if (this.initClearChiefContext) {
             const clearCmd = clearCommandForCli(chiefCli);
-            await hc(["send", this.initChiefAddr, clearCmd]);
-            if (chiefCli.toLowerCase().includes("cline")) {
-              await cx.sleep(1500);
-            } else {
-              await Promise.race([
-                hc(["wait", this.initChiefAddr]).catch(() => null),
-                cx.sleep(8000),
-              ]);
-              await cx.sleep(500);
+            if (clearCmd) {
+              const clearRes = await hc(["send", this.initChiefAddr, clearCmd]);
+              assertHcOk(clearRes, `hc send(${clearCmd})`);
+              if (shouldWaitForCliTurn(chiefCli)) {
+                await Promise.race([
+                  hc(["wait", this.initChiefAddr]).catch(() => null),
+                  cx.sleep(8000),
+                ]);
+              }
             }
           }
 
@@ -1043,7 +1227,8 @@ export default class CrossMachine extends View {
             chiefOs,
             panels: panelSnapshots,
           });
-          await hc(["send", this.initChiefAddr, prompt]);
+          const promptRes = await hc(["send", this.initChiefAddr, prompt]);
+          assertHcOk(promptRes, `hc send(prompt -> ${this.initChiefAddr})`);
         }
 
         this.initApplying = false;
@@ -1227,10 +1412,18 @@ export default class CrossMachine extends View {
                         .child(div().text_size(10).text_color(t.muted).child("Launch CLI:"))
                         .children(
                           row.cliChoices.map((choice, cIdx) => {
-                            const selected = row.selectedCli === choice.cmd;
-                            const bg = selected ? t.accent : t.raised;
-                            const fg = selected ? t.accent_foreground : t.foreground;
-                            return h_flex()
+                            const selected = !choice.disabled && row.selectedCli === choice.cmd;
+                            const bg = choice.disabled
+                              ? t.background
+                              : selected
+                                ? t.accent
+                                : t.raised;
+                            const fg = choice.disabled
+                              ? t.dim
+                              : selected
+                                ? t.accent_foreground
+                                : t.foreground;
+                            const chip = h_flex()
                               .id(`cm-init-cli-${idx}-${cIdx}`)
                               .gap(4)
                               .px(7)
@@ -1238,13 +1431,6 @@ export default class CrossMachine extends View {
                               .rounded(5)
                               .bg(bg)
                               .items_center()
-                              .cursor_pointer()
-                              .hover((s) => s.opacity(0.86))
-                              .on_click((_e, cx) => {
-                                cx.stop_propagation();
-                                row.selectedCli = choice.cmd;
-                                cx.notify();
-                              })
                               .when(Boolean(choice.prog), (btnEl) =>
                                 btnEl.child(programIcon(choice.prog, 11, fg)),
                               )
@@ -1255,6 +1441,17 @@ export default class CrossMachine extends View {
                                   .text_color(fg)
                                   .child(choice.label),
                               );
+                            if (choice.disabled) {
+                              return chip.opacity(0.5);
+                            }
+                            return chip
+                              .cursor_pointer()
+                              .hover((s) => s.opacity(0.86))
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                row.selectedCli = choice.cmd;
+                                cx.notify();
+                              });
                           }),
                         ),
                     ),
@@ -1263,8 +1460,15 @@ export default class CrossMachine extends View {
           ),
       )
       // Footer
-      .child(
-        h_flex()
+      .child((() => {
+        const chiefRow = this.initRows.find((r) => r.address === this.initChiefAddr) ?? null;
+        const chiefCli = chiefRow
+          ? (chiefRow.isRunningLlm ? chiefRow.runningLlmName : chiefRow.selectedCli)
+          : "";
+        const clearCmd = chiefCli ? clearCommandForCli(chiefCli) : null;
+        const canClear = Boolean(clearCmd);
+        const clearActive = canClear && this.initClearChiefContext;
+        return h_flex()
           .gap(6)
           .pt(4)
           .items_center()
@@ -1273,8 +1477,8 @@ export default class CrossMachine extends View {
               .flex_1()
               .truncate()
               .text_size(10.5)
-              .text_color(t.muted)
-              .child(this.initChiefAddr ? `Chief: ${this.initChiefAddr}` : "No Chief selected"),
+              .text_color(this.initChiefAddr ? t.muted : t.blocked)
+              .child(this.initChiefAddr ? `Chief: ${this.initChiefAddr}` : "No Chief selected (required)"),
           )
           .child(
             h_flex()
@@ -1283,23 +1487,27 @@ export default class CrossMachine extends View {
               .px(7)
               .py(3)
               .rounded(5)
-              .bg(t.raised)
+              .bg(canClear ? t.raised : t.background)
               .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.initClearChiefContext = !this.initClearChiefContext;
-                cx.notify();
-              })
+              .when(canClear, (el) =>
+                el
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.initClearChiefContext = !this.initClearChiefContext;
+                    cx.notify();
+                  }),
+              )
+              .when(!canClear, (el) => el.opacity(0.5))
               .child(
                 h_flex()
                   .size(12)
                   .rounded(3)
                   .border_1()
-                  .border_color(this.initClearChiefContext ? t.accent : t.dim)
+                  .border_color(clearActive ? t.accent : t.dim)
                   .items_center()
                   .justify_center()
-                  .when(this.initClearChiefContext, (el) =>
+                  .when(clearActive, (el) =>
                     el
                       .bg(t.accent)
                       .child(svg(I("check")).size(9).flex_none().text_color(t.accent_foreground)),
@@ -1309,9 +1517,17 @@ export default class CrossMachine extends View {
                 div()
                   .text_size(10.5)
                   .font_medium()
-                  .text_color(this.initClearChiefContext ? t.foreground : t.muted)
-                  .child("Clear Chief context"),
+                  .text_color(clearActive ? t.foreground : t.muted)
+                  .child(canClear ? "Clear Chief context" : "Clear context (unsupported)"),
               ),
+          )
+          .when(clearActive, (el) =>
+            el.child(
+              div()
+                .text_size(9.5)
+                .text_color(t.blocked)
+                .child(`기존 Chief 대화 초기화(${clearCmd})`),
+            ),
           )
           .child(this.btn(t, "cm-init-cancel", "취소 / Esc", () => this.close()))
           .child(
@@ -1322,8 +1538,8 @@ export default class CrossMachine extends View {
               (cx) => this.applyInit(cx),
               { accent: true },
             ),
-          ),
-      );
+          );
+      })());
   }
 
   render() {
@@ -1332,9 +1548,14 @@ export default class CrossMachine extends View {
       return this.renderInitDialog(t);
     }
     const { now, machineRecords, agentByAddr, termByAddr, paneByTerminal } = this.buildModel();
-    const totalAgents = machineRecords.reduce((n, m) => n + m.agents.length, 0);
+    const totalAgents = machineRecords.reduce((n, m) => n + m.activeAgents, 0);
+    const totalTerms = machineRecords.reduce((n, m) => n + m.terminals.length, 0);
     const totalWorking = machineRecords.reduce((n, m) => n + m.counts.working, 0);
     const totalBlocked = machineRecords.reduce((n, m) => n + m.counts.blocked, 0);
+    const totalError = machineRecords.reduce((n, m) => n + m.counts.error, 0);
+    const updatedLabel = this.lastUpdatedAt
+      ? `Updated ${new Date(this.lastUpdatedAt).toTimeString().slice(0, 8)}`
+      : "";
     const visibleRecords =
       this.filterMachine === "__all__"
         ? machineRecords
@@ -1359,14 +1580,59 @@ export default class CrossMachine extends View {
           .child(svg(I("server")).size(14).text_color(t.accent))
           .child(div().text_size(13).font_semibold().child("Chief"))
           .child(this.iconPill(t, "server", machineRecords.length, t.dim, `Machines: ${machineRecords.length}`, "cm-h-machines"))
-          .child(this.iconPill(t, "terminal", totalAgents, t.muted, `Agents: ${totalAgents}`, "cm-h-agents"))
+          .child(this.iconPill(t, "terminal", totalAgents, t.muted, `Active Agents: ${totalAgents}`, "cm-h-agents"))
+          .child(this.iconPill(t, "layers", totalTerms, t.dim, `Live Terminals: ${totalTerms}`, "cm-h-terms"))
           .when(totalWorking > 0, (el) =>
             el.child(this.iconPill(t, "spinner", totalWorking, t.working, `Working: ${totalWorking}`, "cm-h-working")),
           )
           .when(totalBlocked > 0, (el) =>
             el.child(this.iconPill(t, "x", totalBlocked, t.blocked, `Blocked: ${totalBlocked}`, "cm-h-blocked")),
           )
+          .when(totalError > 0, (el) =>
+            el.child(this.iconPill(t, "x", totalError, t.error ?? t.blocked, `Error: ${totalError}`, "cm-h-error")),
+          )
+          .when(Boolean(updatedLabel), (el) =>
+            el.child(div().text_size(10).text_color(t.dim).child(updatedLabel)),
+          )
           .child(div().flex_1())
+          .child(
+            h_flex()
+              .id("cm-auto-approval")
+              .gap(5)
+              .px(7)
+              .py(3)
+              .rounded(5)
+              .bg(this.autoApproval ? t.accent + "20" : t.raised)
+              .border_1()
+              .border_color(this.autoApproval ? t.accent : t.border)
+              .items_center()
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.toggleAutoApproval(cx);
+              })
+              .child(
+                h_flex()
+                  .size(12)
+                  .rounded(3)
+                  .border_1()
+                  .border_color(this.autoApproval ? t.accent : t.dim)
+                  .items_center()
+                  .justify_center()
+                  .when(this.autoApproval, (el) =>
+                    el
+                      .bg(t.accent)
+                      .child(svg(I("check")).size(9).flex_none().text_color(t.accent_foreground)),
+                  ),
+              )
+              .child(
+                div()
+                  .text_size(10.5)
+                  .font_medium()
+                  .text_color(this.autoApproval ? t.foreground : t.muted)
+                  .child("Auto Approval"),
+              ),
+          )
           .child(this.btn(t, "cm-refresh", this.refreshing ? "…" : "Refresh", (cx) => this.refreshAll(cx)))
           .child(
             this.btn(t, "cm-init", "Init", () =>
